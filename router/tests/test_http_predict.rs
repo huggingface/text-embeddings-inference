@@ -1,69 +1,57 @@
-// mod common;
-//
-// use crate::common::{start_server, Score};
-// use anyhow::Result;
-// use insta::internals::YamlMatcher;
-// use serde::{Deserialize, Serialize};
-// use serde_json::json;
-// use text_embeddings_backend::DType;
-//
-// #[derive(Serialize, Deserialize, Debug, PartialEq)]
-// pub struct SnapshotPrediction {
-//     score: Score,
-//     label: String,
-// }
-//
-// #[tokio::test]
-// #[serial_test::serial]
-// #[cfg(feature = "http")]
-// async fn test_predict() -> Result<()> {
-//     let model_id = if cfg!(feature = "ort") {
-//         "SamLowe/roberta-base-go_emotions-onnx"
-//     } else {
-//         "SamLowe/roberta-base-go_emotions"
-//     };
-//
-//     start_server(model_id.to_string(), None, DType::Float32).await?;
-//
-//     let request = json!({
-//         "inputs": "test"
-//     });
-//
-//     let client = reqwest::Client::new();
-//     let res = client
-//         .post("http://0.0.0.0:8090/predict")
-//         .json(&request)
-//         .send()
-//         .await?;
-//
-//     let predictions_single = res.json::<Vec<SnapshotPrediction>>().await?;
-//     let matcher = YamlMatcher::<Vec<SnapshotPrediction>>::new();
-//     insta::assert_yaml_snapshot!("predictions_single", predictions_single, &matcher);
-//
-//     let request = json!({
-//         "inputs": vec![
-//             vec!["test"],
-//             vec!["test"],
-//             vec!["test"],
-//             vec!["test"],
-//             vec!["test"],
-//         ],
-//     });
-//
-//     let client = reqwest::Client::new();
-//     let res = client
-//         .post("http://0.0.0.0:8090/predict")
-//         .json(&request)
-//         .send()
-//         .await?;
-//
-//     let predictions_batch = res.json::<Vec<Vec<SnapshotPrediction>>>().await?;
-//     let matcher = YamlMatcher::<Vec<Vec<SnapshotPrediction>>>::new();
-//     insta::assert_yaml_snapshot!("predictions_batch", predictions_batch, &matcher);
-//
-//     for predictions in &predictions_batch {
-//         assert_eq!(predictions, &predictions_single);
-//     }
-//
-//     Ok(())
-// }
+#![cfg(all(feature = "http", feature = "candle"))]
+
+mod common;
+
+use anyhow::Result;
+use serde::Deserialize;
+use serde_json::json;
+use text_embeddings_backend::DType;
+
+#[derive(Debug, Deserialize)]
+struct Prediction {
+    label: String,
+    score: f32,
+}
+
+#[tokio::test]
+async fn multi_label_predictions_use_independent_sigmoids() -> Result<()> {
+    // The local BERT fixture has a zero classifier weight matrix and biases of 1 and 2.
+    let model_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/multi_label_bert"
+    );
+    let port = 8092;
+    common::start_server_with_ports(model_path.to_owned(), None, DType::Float32, port, 9002)
+        .await?;
+
+    let client = reqwest::Client::new();
+    for raw_scores in [true, false] {
+        let predictions: Vec<Prediction> = client
+            .post(format!("http://127.0.0.1:{port}/predict"))
+            .json(&json!({"inputs": "a", "raw_scores": raw_scores}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        assert_eq!(predictions.len(), 2);
+        for (label, logit) in [("first", 1.0_f32), ("second", 2.0_f32)] {
+            let prediction = predictions
+                .iter()
+                .find(|prediction| prediction.label == label)
+                .unwrap_or_else(|| panic!("missing prediction for {label}"));
+            let expected = if raw_scores {
+                logit
+            } else {
+                1.0 / (1.0 + (-logit).exp())
+            };
+            assert!(
+                (prediction.score - expected).abs() < 1e-6,
+                "unexpected score for {label} with raw_scores={raw_scores}: {prediction:?}"
+            );
+        }
+    }
+
+    Ok(())
+}
