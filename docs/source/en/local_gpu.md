@@ -19,6 +19,15 @@ rendered properly in your Markdown viewer.
 You can install `text-embeddings-inference` locally to run it on your own machine with a GPU.
 To make sure that your hardware is supported, check out the [Supported models and hardware](supported_models) page.
 
+## Step 0: Clone the repository
+
+Clone the repository and run the remaining commands from the repository directory.
+
+```shell
+git clone https://github.com/huggingface/text-embeddings-inference.git
+cd text-embeddings-inference
+```
+
 ## Step 1: CUDA and NVIDIA drivers
 
 Make sure you have CUDA and the NVIDIA drivers installed - NVIDIA drivers on your device need to be compatible with CUDA version 12.2 or higher.
