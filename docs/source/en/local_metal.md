@@ -38,6 +38,15 @@ text-embeddings-router --model-id $model --port 8080
 
 Alternatively, you can build from source. Here are the step-by-step instructions:
 
+## Step 0: Clone the repository
+
+Clone the repository and run the remaining commands from the repository directory.
+
+```shell
+git clone https://github.com/huggingface/text-embeddings-inference.git
+cd text-embeddings-inference
+```
+
 ## Step 1: Install Rust
 
 [Install Rust](https://rustup.rs/) on your machine by run the following in your terminal, then following the instructions:
