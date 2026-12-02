@@ -1,4 +1,4 @@
-import grpc from 'k6/experimental/grpc';
+import grpc from 'k6/net/grpc';
 import {Counter, Trend} from 'k6/metrics';
 
 const host = __ENV.HOST || '127.0.0.1:8080';
