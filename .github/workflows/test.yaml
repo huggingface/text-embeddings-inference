@@ -7,7 +7,7 @@ on:
         description: PR number (blank runs on main)
         type: string
       tests:
-        description: related, all, or CPU targets such as test_qwen3,test_http_rerank,test_grpc_rerank
+        description: related, all, or CPU targets such as test_qwen3,test_http_rerank,test_http_predict,test_grpc_rerank
         default: related
         type: string
   push:
@@ -151,7 +151,7 @@ jobs:
         with:
           script: |
             const fs = require('node:fs');
-            const httpTests = ['test_http_embed', 'test_http_rerank']
+            const httpTests = ['test_http_embed', 'test_http_predict', 'test_http_rerank']
               .filter(name => fs.existsSync(`router/tests/${name}.rs`));
             const grpcTests = ['test_grpc_rerank']
               .filter(name => fs.existsSync(`router/tests/${name}.rs`));
@@ -188,6 +188,10 @@ jobs:
                 const snapshot = path.match(/^(?:backends\/candle|router)\/tests\/snapshots\/(test_[a-z0-9_]+?)__/);
                 const router = path.match(/^router\/tests\/(test_(?:http|grpc)_[a-z0-9_]+)\.rs$/);
                 if (['router/src/http/server.rs', 'router/src/http/types.rs', 'router/tests/common.rs'].includes(path)) return httpTests;
+                if (['router/src/lib.rs', 'core/src/infer.rs'].includes(path) ||
+                    path.startsWith('router/tests/fixtures/multi_label_bert/')) {
+                  return ['test_http_predict'];
+                }
                 if (path === 'router/src/grpc/server.rs') return grpcTests;
                 if (path === 'backends/candle/src/models/qwen3.rs') {
                   return ['test_qwen3', 'test_qwen3_equal_length_batch', 'test_pplx1'].filter(name => available.includes(name));
@@ -262,7 +266,7 @@ jobs:
           for target in "${targets[@]}"; do
             [[ "$target" =~ ^test_[a-z0-9_]+$ ]] || exit 1
             case "$target" in
-              test_http_embed|test_http_rerank) http_args+=(--test "$target") ;;
+              test_http_embed|test_http_predict|test_http_rerank) http_args+=(--test "$target") ;;
               test_grpc_rerank) grpc_args+=(--test "$target") ;;
               *) candle_args+=(--test "$target") ;;
             esac

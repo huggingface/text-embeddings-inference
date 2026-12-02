@@ -1,0 +1,27 @@
+{
+  "model_type": "bert",
+  "architectures": [
+    "BertForSequenceClassification"
+  ],
+  "max_position_embeddings": 32,
+  "pad_token_id": 0,
+  "vocab_size": 3,
+  "hidden_size": 4,
+  "num_hidden_layers": 0,
+  "num_attention_heads": 1,
+  "intermediate_size": 8,
+  "hidden_act": "gelu",
+  "hidden_dropout_prob": 0,
+  "initializer_range": 0.02,
+  "type_vocab_size": 2,
+  "layer_norm_eps": 1e-12,
+  "problem_type": "multi_label_classification",
+  "id2label": {
+    "0": "first",
+    "1": "second"
+  },
+  "label2id": {
+    "first": 0,
+    "second": 1
+  }
+}
