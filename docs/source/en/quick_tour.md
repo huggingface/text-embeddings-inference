@@ -104,6 +104,8 @@ curl http://localhost:8080/v1/embeddings \
   }'
 ```
 
+The `input` field also accepts token IDs from the served model's tokenizer. When no prompt is configured, TEI uses the supplied IDs directly, including any special tokens you include. The model's input length limit still applies.
+
 ## Re-rankers and sequence classification
 
 TEI also supports re-ranker and classic sequence classification models.

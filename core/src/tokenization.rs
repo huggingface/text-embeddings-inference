@@ -378,36 +378,66 @@ fn encode_input(
     prompts: Option<&HashMap<String, String>>,
     tokenizer: &mut Tokenizer,
 ) -> Result<ValidEncoding, TextEmbeddingsError> {
-    // Default truncation params
-    let truncate_params = truncate.then_some(TruncationParams {
-        direction: truncation_direction,
-        max_length: max_input_length,
-        strategy: TruncationStrategy::LongestFirst,
-        stride: 0,
-    });
+    let validate_length = |seq_len| {
+        if seq_len > max_input_length {
+            return Err(TextEmbeddingsError::Validation(format!(
+                "`inputs` must have less than {max_input_length} tokens. Given: {seq_len}"
+            )));
+        }
+        Ok(())
+    };
 
-    let (_, encoding) = tokenize_input(
-        inputs,
-        true,
-        max_input_length,
-        truncate_params,
-        default_prompt,
-        prompt_name,
-        prompts,
-        tokenizer,
-    )?;
-    let seq_len = encoding.len();
+    let (input_ids, token_type_ids) = match inputs {
+        // Decoding to text and encoding it again can change the supplied IDs.
+        EncodingInput::Ids(mut ids) if default_prompt.is_none() && prompt_name.is_none() => {
+            if truncate && ids.len() > max_input_length {
+                match truncation_direction {
+                    TruncationDirection::Right => ids.truncate(max_input_length),
+                    TruncationDirection::Left => {
+                        ids.drain(..ids.len() - max_input_length);
+                    }
+                }
+            }
+            validate_length(ids.len())?;
+            if let Some(id) = ids.iter().find(|&&id| tokenizer.id_to_token(id).is_none()) {
+                return Err(TextEmbeddingsError::Validation(format!(
+                    "Token ID {id} is not in the tokenizer vocabulary"
+                )));
+            }
+            let token_type_ids = vec![0; ids.len()];
+            (ids, token_type_ids)
+        }
+        inputs => {
+            let truncate_params = truncate.then_some(TruncationParams {
+                direction: truncation_direction,
+                max_length: max_input_length,
+                strategy: TruncationStrategy::LongestFirst,
+                stride: 0,
+            });
 
-    if seq_len > max_input_length {
-        return Err(TextEmbeddingsError::Validation(format!(
-            "`inputs` must have less than {max_input_length} tokens. Given: {seq_len}"
-        )));
-    }
+            let (_, encoding) = tokenize_input(
+                inputs,
+                true,
+                max_input_length,
+                truncate_params,
+                default_prompt,
+                prompt_name,
+                prompts,
+                tokenizer,
+            )?;
+            validate_length(encoding.len())?;
+            (
+                encoding.get_ids().to_vec(),
+                encoding.get_type_ids().to_vec(),
+            )
+        }
+    };
+    let seq_len = input_ids.len();
     let histogram = metrics::histogram!("te_request_input_length");
     histogram.record(seq_len as f64);
     Ok(ValidEncoding {
-        input_ids: encoding.get_ids().to_vec(),
-        token_type_ids: encoding.get_type_ids().to_vec(),
+        input_ids,
+        token_type_ids,
         position_ids: (position_offset as u32..(seq_len + position_offset) as u32)
             .collect::<Vec<_>>(),
     })
@@ -551,6 +581,100 @@ mod tests {
     use hf_hub::api::sync::ApiBuilder;
     use tokenizers::models::wordlevel::WordLevel;
     use tokenizers::pre_tokenizers::whitespace::Whitespace;
+
+    fn token_id_fixture() -> Tokenizer {
+        let model = WordLevel::builder()
+            .vocab(
+                [("a-b", 0), ("a", 1), ("-", 2), ("b", 3), ("query", 4)]
+                    .into_iter()
+                    .map(|(token, id)| (token.to_string(), id))
+                    .collect(),
+            )
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(Whitespace {}));
+        tokenizer
+    }
+
+    #[tokio::test]
+    async fn pretokenized_ids_keep_their_original_ids_and_positions() {
+        let tokenizer = Tokenization::new(1, token_id_fixture(), 8, 2, None, None);
+        let encoding = tokenizer
+            .encode(
+                EncodingInput::Ids(vec![0, 3]),
+                false,
+                TruncationDirection::Right,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(encoding.input_ids, vec![0, 3]);
+        assert_eq!(encoding.token_type_ids, vec![0, 0]);
+        assert_eq!(encoding.position_ids, vec![2, 3]);
+    }
+
+    #[tokio::test]
+    async fn pretokenized_ids_are_truncated_without_retokenizing() {
+        let tokenizer = Tokenization::new(1, token_id_fixture(), 2, 0, None, None);
+        for (direction, expected) in [
+            (TruncationDirection::Right, vec![0, 1]),
+            (TruncationDirection::Left, vec![1, 0]),
+        ] {
+            let encoding = tokenizer
+                .encode(EncodingInput::Ids(vec![0, 1, 0]), true, direction, None)
+                .await
+                .unwrap();
+            assert_eq!(encoding.input_ids, expected);
+        }
+
+        let error = tokenizer
+            .encode(
+                EncodingInput::Ids(vec![0, 1, 0]),
+                false,
+                TruncationDirection::Right,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, TextEmbeddingsError::Validation(message) if message.ends_with("Given: 3"))
+        );
+    }
+
+    #[tokio::test]
+    async fn pretokenized_ids_reject_unknown_tokens() {
+        let tokenizer = Tokenization::new(1, token_id_fixture(), 8, 0, None, None);
+        let error = tokenizer
+            .encode(
+                EncodingInput::Ids(vec![0, 999]),
+                false,
+                TruncationDirection::Right,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, TextEmbeddingsError::Validation(message) if message.contains("999"))
+        );
+    }
+
+    #[tokio::test]
+    async fn pretokenized_ids_with_a_default_prompt_keep_using_the_template() {
+        let tokenizer = Tokenization::new(1, token_id_fixture(), 8, 0, Some("query ".into()), None);
+        let encoding = tokenizer
+            .encode(
+                EncodingInput::Ids(vec![0]),
+                false,
+                TruncationDirection::Right,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(encoding.input_ids, vec![4, 1, 2, 3]);
+    }
 
     #[test]
     fn apply_limit_keeps_truncation_side() {
