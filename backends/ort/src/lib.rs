@@ -18,7 +18,7 @@ mod tests;
 
 const TOKEN_EMBEDDING_OUTPUTS: [&str; 2] = ["last_hidden_state", "token_embeddings"];
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
     pub pad_token_id: Option<usize>,
     pub eos_token_id: Option<usize>,
@@ -30,16 +30,50 @@ pub struct Config {
 
     // NOTE: The fields below are only required when the ONNX model expects the `past_key_values`
     // as input i.e., whenever the ONNX model has been exported with optimized MHA/MQA nodes
-    // NOTE: The aliases from `n_embd`, `n_layer`, and `n_head` have been included for some edge
-    // cases as e.g. `nomic-ai/nomic-embed-text-v1`, given that those ONNX exports use MQA
-    #[serde(alias = "n_embd")]
-    pub hidden_size: usize,
-    #[serde(alias = "n_layer")]
-    pub num_hidden_layers: usize,
-    #[serde(alias = "n_head")]
+    // NOTE: `n_embd`, `n_layer`, and `n_head` are read for some edge cases as e.g.
+    // `nomic-ai/nomic-embed-text-v1`, and are not aliases since both names can be present
+    pub hidden_size: Option<usize>,
+    pub n_embd: Option<usize>,
+    pub num_hidden_layers: Option<usize>,
+    pub n_layer: Option<usize>,
     pub num_attention_heads: Option<usize>,
+    pub n_head: Option<usize>,
     pub num_key_value_heads: Option<usize>,
     pub head_dim: Option<usize>,
+}
+
+impl Config {
+    /// Number of layers, key/value heads, and head size of the `past_key_values` inputs
+    fn past_key_values_shape(&self) -> Result<(usize, usize, usize), BackendError> {
+        let required = |value: Option<usize>, names: &str| {
+            value.ok_or_else(|| {
+                BackendError::Start(format!(
+                    "{names} is required in `config.json` to build the `past_key_values` inputs"
+                ))
+            })
+        };
+        let num_hidden_layers = required(
+            self.num_hidden_layers.or(self.n_layer),
+            "`num_hidden_layers` or `n_layer`",
+        )?;
+        let num_attention_heads = required(
+            self.num_attention_heads.or(self.n_head),
+            "`num_attention_heads` or `n_head`",
+        )?;
+        // NOTE: with GQA/MQA the key/value heads are shared, but they keep the size of the
+        // attention heads
+        let num_key_value_heads = self.num_key_value_heads.unwrap_or(num_attention_heads);
+        let head_size = match self.head_dim {
+            Some(head_dim) => head_dim,
+            None => {
+                required(
+                    self.hidden_size.or(self.n_embd),
+                    "`hidden_size` or `n_embd`",
+                )? / num_attention_heads
+            }
+        };
+        Ok((num_hidden_layers, num_key_value_heads, head_size))
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -74,7 +108,7 @@ pub struct OrtBackend {
     // NOTE: required since the key can either be `token_type_ids` or `input_type`
     token_type_ids_key: String,
     position_ids: bool,
-    past_key_values: bool,
+    past_key_values: Option<(usize, usize, usize)>,
 
     pool: Pool,
 }
@@ -163,6 +197,12 @@ impl OrtBackend {
                 _ => {}
             }
         }
+
+        let past_key_values = if past_key_values {
+            Some(config.past_key_values_shape()?)
+        } else {
+            None
+        };
 
         Ok(Self {
             session: Mutex::new(session),
@@ -312,37 +352,20 @@ impl OrtBackend {
 
         let input_lengths = ndarray::Array1::from_vec(input_lengths);
 
-        let past_key_values = if self.past_key_values {
-            let num_hidden_layers = self.config.num_hidden_layers;
-            let num_attention_heads = self.config.num_attention_heads.ok_or_else(|| {
-                BackendError::Inference(
-                    "`num_attention_heads` is required in `config.json` to build the `past_key_values` inputs"
-                        .to_string(),
-                )
-            })?;
-            // NOTE: with GQA/MQA the key/value heads are shared, but they keep the size of the
-            // attention heads
-            let num_key_value_heads = self
-                .config
-                .num_key_value_heads
-                .unwrap_or(num_attention_heads);
-            let head_size = self
-                .config
-                .head_dim
-                .unwrap_or(self.config.hidden_size / num_attention_heads);
-            let mut arrays = Vec::new();
+        let past_key_values =
+            self.past_key_values
+                .map(|(num_hidden_layers, num_key_value_heads, head_size)| {
+                    let mut arrays = Vec::with_capacity(num_hidden_layers);
 
-            for _ in 0..num_hidden_layers {
-                let shape = (batch_size, num_key_value_heads, 0, head_size);
-                let key_array = ndarray::Array4::<f32>::zeros(shape);
-                let value_array = ndarray::Array4::<f32>::zeros(shape);
-                arrays.push((key_array, value_array));
-            }
+                    for _ in 0..num_hidden_layers {
+                        let shape = (batch_size, num_key_value_heads, 0, head_size);
+                        let key_array = ndarray::Array4::<f32>::zeros(shape);
+                        let value_array = ndarray::Array4::<f32>::zeros(shape);
+                        arrays.push((key_array, value_array));
+                    }
 
-            Some(arrays)
-        } else {
-            None
-        };
+                    arrays
+                });
 
         Ok((
             ModelInputs {

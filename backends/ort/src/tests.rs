@@ -21,19 +21,15 @@ fn backend(graph: &[u8], padding_side: PaddingSide, pool: Pool) -> OrtBackend {
         session: Mutex::new(session),
         config: Config {
             pad_token_id: Some(0),
-            eos_token_id: None,
-            model_type: None,
-            hidden_size: 2,
-            num_hidden_layers: 1,
-            num_attention_heads: None,
-            num_key_value_heads: None,
-            head_dim: None,
+            hidden_size: Some(2),
+            num_hidden_layers: Some(1),
+            ..Default::default()
         },
         tokenizer_config: TokenizerConfig { padding_side },
         token_type_ids: false,
         token_type_ids_key: String::from("token_type_ids"),
         position_ids: false,
-        past_key_values: false,
+        past_key_values: None,
         pool,
     }
 }
@@ -133,15 +129,41 @@ fn past_key_values_use_the_attention_head_size() {
     // derived from `hidden_size` and once with an explicit `head_dim` as in Qwen3 configs
     for (hidden_size, num_attention_heads, head_dim) in [(16, 4, None), (64, 8, Some(4))] {
         let mut backend = backend(PAST_KEY_VALUES, PaddingSide::Right, Pool::Mean);
-        backend.past_key_values = true;
-        backend.config.hidden_size = hidden_size;
+        backend.config.hidden_size = Some(hidden_size);
         backend.config.num_attention_heads = Some(num_attention_heads);
         backend.config.num_key_value_heads = Some(2);
         backend.config.head_dim = head_dim;
+        backend.past_key_values = Some(backend.config.past_key_values_shape().unwrap());
 
         let pooled = backend.embed(batch(vec![0, 1, 2], vec![])).unwrap();
         assert_pooled(&pooled, 0, &[3.0, 1.0]);
         assert_pooled(&pooled, 1, &[4.5, 1.0]);
         assert_pooled(&pooled, 2, &[2.0, 1.0]);
     }
+}
+
+#[test]
+fn config_names_are_resolved_for_past_key_values() {
+    // `nomic-ai/nomic-embed-text-v1.5` has both names of each field, GPT-2 style configs have only
+    // `n_embd`, `n_layer`, and `n_head`
+    for content in [
+        r#"{"hidden_size": 16, "n_embd": 16, "num_hidden_layers": 1, "n_layer": 1, "num_attention_heads": 4, "n_head": 4, "num_key_value_heads": 2}"#,
+        r#"{"n_embd": 16, "n_layer": 1, "n_head": 4, "num_key_value_heads": 2}"#,
+    ] {
+        let mut backend = backend(PAST_KEY_VALUES, PaddingSide::Right, Pool::Mean);
+        backend.config = serde_json::from_str(content).unwrap();
+        backend.past_key_values = Some(backend.config.past_key_values_shape().unwrap());
+
+        let pooled = backend.embed(batch(vec![0, 1, 2], vec![])).unwrap();
+        assert_pooled(&pooled, 0, &[3.0, 1.0]);
+    }
+
+    // DistilBERT configs name none of them, which only the `past_key_values` inputs need
+    let config: Config =
+        serde_json::from_str(r#"{"dim": 768, "n_layers": 6, "n_heads": 12}"#).unwrap();
+    assert!(matches!(
+        config.past_key_values_shape(),
+        Err(BackendError::Start(message))
+            if message.contains("`num_hidden_layers` or `n_layer` is required")
+    ));
 }
