@@ -57,7 +57,7 @@ impl Gemma3Config {
         let theta = match attention_type {
             AttentionType::FullAttention => self
                 .rope_theta
-                .or_else(|| match &self.rope_parameters {
+                .or(match &self.rope_parameters {
                     Some(Gemma3RopeParameters::Flat(params)) => Some(params.rope_theta),
                     _ => None,
                 })
@@ -709,7 +709,7 @@ impl Gemma3Model {
             .map(|layer_idx| {
                 let attention_type = match &config.layer_types {
                     Some(layer_types) => layer_types[layer_idx],
-                    None if (layer_idx + 1) % sliding_window_pattern == 0 => {
+                    None if (layer_idx + 1).is_multiple_of(sliding_window_pattern) => {
                         AttentionType::FullAttention
                     }
                     None => AttentionType::SlidingAttention,

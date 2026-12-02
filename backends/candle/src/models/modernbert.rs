@@ -66,7 +66,7 @@ impl ModernBertConfig {
         if global_interval == 0 {
             candle::bail!("`global_attn_every_n_layers` must be greater than zero");
         }
-        Ok(index % global_interval != 0)
+        Ok(!index.is_multiple_of(global_interval))
     }
 
     pub(super) fn rotary_inv_freqs(&self, device: &Device, local: bool) -> Result<Tensor> {
