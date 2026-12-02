@@ -34,6 +34,21 @@ pub struct GTEConfig {
     pub id2label: Option<HashMap<String, String>>,
 }
 
+impl GTEConfig {
+    pub(super) fn rotary_inv_freqs(&self, device: &Device) -> Result<Tensor> {
+        let dim = self.hidden_size / self.num_attention_heads;
+        if let Some(params) = &self.rope_parameters {
+            return params.scale(get_inv_freqs(dim, params.rope_theta, device, None)?);
+        }
+
+        let Some(theta) = self.rope_theta else {
+            candle::bail!("Neither `rope_theta` nor `rope_parameters.rope_theta` are defined in the `config.json`");
+        };
+        tracing::warn!("Legacy GTE RoPE fields in `config.json` are deprecated as of TEI 1.11.0. Use a model revision with `rope_parameters` when available.");
+        get_inv_freqs(dim, theta, device, self.rope_scaling.as_ref())
+    }
+}
+
 // Native Transformers GTE configs have no `position_embedding_type`, and GTE always uses rope
 fn default_position_embedding_type() -> PositionEmbeddingType {
     PositionEmbeddingType::Rope
@@ -420,27 +435,7 @@ impl GTEModel {
             Self::inner_load(vb.pp("new"), config)
                 .or_else(|_| Self::inner_load(vb.clone(), config))?;
 
-        // NOTE: https://github.com/huggingface/transformers/pull/39847
-        let rope_theta = match config.rope_theta {
-            Some(rope_theta) => rope_theta,
-            None => match &config.rope_parameters {
-                Some(rope_parameters) => rope_parameters.rope_theta,
-                None => candle::bail!("Neither `rope_theta` nor `rope_parameters.rope_theta` are defined in the `config.json`"),
-            },
-        };
-
-        let rotary_dim = encoder.layers[0].attention.attention_head_size;
-        let inv_freqs = get_inv_freqs(
-            rotary_dim,
-            rope_theta,
-            vb.device(),
-            config.rope_scaling.as_ref(),
-        )?;
-        let inv_freqs = match &config.rope_parameters {
-            Some(rope_parameters) => rope_parameters.scale(inv_freqs)?,
-            None => inv_freqs,
-        };
-
+        let inv_freqs = config.rotary_inv_freqs(vb.device())?;
         let rotary_cache =
             get_cos_sin(config.max_position_embeddings, &inv_freqs, vb.dtype(), true)?;
 
@@ -456,7 +451,7 @@ impl GTEModel {
             device: vb.device().clone(),
             dtype: vb.dtype(),
             span: tracing::span!(tracing::Level::TRACE, "model"),
-            rotary_dim,
+            rotary_dim: config.hidden_size / config.num_attention_heads,
         })
     }
 

@@ -1,5 +1,5 @@
 use crate::flash_attn::flash_attn_varlen;
-use crate::layers::{get_cos_sin, get_inv_freqs, index_select, LayerNorm, Linear};
+use crate::layers::{get_cos_sin, index_select, LayerNorm, Linear};
 use crate::models::gte::{GTEClassificationHead, GTEConfig, GTEMLP};
 use crate::models::{Model, PositionEmbeddingType};
 
@@ -199,26 +199,7 @@ impl FlashGTEModel {
             Self::inner_load(vb.pp("new"), config)
                 .or_else(|_| Self::inner_load(vb.clone(), config))?;
 
-        // NOTE: https://github.com/huggingface/transformers/pull/39847
-        let rope_theta = match config.rope_theta {
-            Some(rope_theta) => rope_theta,
-            None => match &config.rope_parameters {
-                Some(rope_parameters) => rope_parameters.rope_theta,
-                None => candle::bail!("Neither `rope_theta` nor `rope_parameters.rope_theta` are defined in the `config.json`"),
-            },
-        };
-
-        let inv_freqs = get_inv_freqs(
-            layers[0].attention.attention_head_size,
-            rope_theta,
-            vb.device(),
-            config.rope_scaling.as_ref(),
-        )?;
-        let inv_freqs = match &config.rope_parameters {
-            Some(rope_parameters) => rope_parameters.scale(inv_freqs)?,
-            None => inv_freqs,
-        };
-
+        let inv_freqs = config.rotary_inv_freqs(vb.device())?;
         let (cos_cache, sin_cache) = get_cos_sin(
             config.max_position_embeddings,
             &inv_freqs,

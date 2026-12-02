@@ -4,7 +4,9 @@ extern crate accelerate_src;
 #[cfg(feature = "mkl")]
 extern crate intel_mkl_src;
 
+use crate::layers::RopeParameters;
 use candle::{Result, Tensor};
+use serde::Deserialize;
 use text_embeddings_backend_core::Batch;
 
 mod bert;
@@ -100,6 +102,28 @@ pub use flash_qwen2::FlashQwen2Model;
 
 #[cfg(feature = "cuda")]
 pub use flash_qwen3::FlashQwen3Model;
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AttentionType {
+    FullAttention,
+    SlidingAttention,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+struct RopeParametersByAttention {
+    full_attention: Option<RopeParameters>,
+    sliding_attention: Option<RopeParameters>,
+}
+
+impl RopeParametersByAttention {
+    fn get(&self, attention_type: AttentionType) -> Option<&RopeParameters> {
+        match attention_type {
+            AttentionType::FullAttention => self.full_attention.as_ref(),
+            AttentionType::SlidingAttention => self.sliding_attention.as_ref(),
+        }
+    }
+}
 
 pub(crate) trait Model {
     fn is_padded(&self) -> bool;
