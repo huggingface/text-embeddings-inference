@@ -81,12 +81,12 @@ struct Args {
     #[clap(default_value = "32", long, env)]
     max_client_batch_size: usize,
 
-    /// Control automatic truncation of inputs that exceed the model's maximum supported size.
-    /// Defaults to `true` (truncation enabled). Set to `false` to disable truncation; when
-    /// disabled and the model's maximum input length exceeds `--max-batch-tokens`, the server
-    /// will refuse to start with an error instead of silently truncating sequences.
+    /// If the model's maximum input length exceeds `--max-batch-tokens`, `true` (the default)
+    /// lowers the server's input limit to that budget. With `false`, the server refuses to start.
+    /// This applies to HTTP and gRPC.
     ///
-    /// Unused for gRPC servers
+    /// For HTTP, this flag sets the default for requests that support an omitted `truncate`
+    /// field. For gRPC, the request's `truncate` field controls truncation and defaults to `false`.
     #[clap(long, env, default_value = "true", num_args = 0..=1, default_missing_value = "true")]
     auto_truncate: bool,
 
