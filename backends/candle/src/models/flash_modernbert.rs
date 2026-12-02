@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::flash_attn::flash_attn_varlen;
-use crate::layers::{get_cos_sin, get_inv_freqs, index_select, LayerNormNoBias, Linear};
+use crate::layers::{get_cos_sin, index_select, LayerNormNoBias, Linear};
 use crate::models::modernbert::{
     ClassificationHead, ModernBertClassificationHead, ModernBertConfig, ModernBertEmbeddings,
     ModernBertMLP,
@@ -50,7 +50,7 @@ impl ModernBertAttention {
 
         let softmax_scale = (1. / (attention_head_size as f64).sqrt()) as f32;
 
-        let use_local_attention = index % config.global_attn_every_n_layers != 0;
+        let use_local_attention = config.use_local_attention(index)?;
 
         Ok(Self {
             wqkv,
@@ -191,8 +191,6 @@ impl ModernBertEncoderLayer {
 struct ModernBertEncoder {
     layers: Vec<ModernBertEncoderLayer>,
 
-    global_attn_every_n_layers: usize,
-
     span: tracing::Span,
 }
 
@@ -204,11 +202,7 @@ impl ModernBertEncoder {
 
         let span = tracing::span!(tracing::Level::TRACE, "encoder");
 
-        Ok(ModernBertEncoder {
-            layers,
-            global_attn_every_n_layers: config.global_attn_every_n_layers,
-            span,
-        })
+        Ok(ModernBertEncoder { layers, span })
     }
 
     fn forward(
@@ -222,9 +216,8 @@ impl ModernBertEncoder {
 
         let mut hidden_states = hidden_states.clone();
 
-        for (index, layer) in self.layers.iter().enumerate() {
-            let use_local_attention = index % self.global_attn_every_n_layers != 0;
-            let (cos, sin) = &rotary_cache[&use_local_attention];
+        for layer in &self.layers {
+            let (cos, sin) = &rotary_cache[&layer.attn.use_local_attention];
 
             hidden_states = layer.forward(&hidden_states, cu_seqlens, cos, sin, max_s)?;
         }
@@ -293,21 +286,16 @@ impl FlashModernBertModel {
             )
         })?;
 
-        let rotary_dim = config.hidden_size / config.num_attention_heads;
         let mut rotary_cache: HashMap<bool, (Tensor, Tensor)> = HashMap::new();
 
         for use_local_attention in [true, false] {
-            let rope_theta = if use_local_attention {
-                config.local_rope_theta
-            } else {
-                config.global_rope_theta
-            };
-
-            let max_position_embeddings = config.max_position_embeddings;
-
-            let inv_freqs = get_inv_freqs(rotary_dim, rope_theta as f32, vb.device(), None)?;
-
-            let (cos, sin) = get_cos_sin(max_position_embeddings, &inv_freqs, vb.dtype(), false)?;
+            let inv_freqs = config.rotary_inv_freqs(vb.device(), use_local_attention)?;
+            let (cos, sin) = get_cos_sin(
+                config.max_position_embeddings,
+                &inv_freqs,
+                vb.dtype(),
+                false,
+            )?;
 
             rotary_cache.insert(use_local_attention, (cos, sin));
         }

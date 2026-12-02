@@ -2,7 +2,7 @@ use crate::layers::{
     apply_rotary, get_cos_sin, get_cublas_lt_wrapper, get_inv_freqs, HiddenAct, LayerNormNoBias,
     Linear,
 };
-use crate::models::Model;
+use crate::models::{AttentionType, Model, RopeParametersByAttention};
 use candle::{DType, Device, IndexOp, Module, Result, Tensor, D};
 use candle_nn::{Embedding, VarBuilder};
 use serde::Deserialize;
@@ -27,12 +27,14 @@ pub struct ModernBertConfig {
     pub bos_token_id: usize,
     pub cls_token_id: usize,
     pub sep_token_id: usize,
-    pub global_rope_theta: f64,
+    pub global_rope_theta: Option<f32>,
     pub attention_bias: bool,
     pub attention_dropout: f64,
-    pub global_attn_every_n_layers: usize,
+    pub global_attn_every_n_layers: Option<usize>,
+    layer_types: Option<Vec<AttentionType>>,
     pub local_attention: usize,
-    pub local_rope_theta: f64,
+    pub local_rope_theta: Option<f32>,
+    rope_parameters: Option<RopeParametersByAttention>,
     pub embedding_dropout: Option<f64>,
     pub mlp_bias: Option<bool>,
     pub mlp_dropout: Option<f64>,
@@ -46,6 +48,49 @@ pub struct ModernBertConfig {
     pub sparse_pred_ignore_index: Option<i64>,
     pub reference_compile: Option<bool>,
     pub num_labels: Option<usize>,
+}
+
+impl ModernBertConfig {
+    pub(super) fn use_local_attention(&self, index: usize) -> Result<bool> {
+        if let Some(layer_types) = &self.layer_types {
+            if layer_types.len() != self.num_hidden_layers {
+                candle::bail!("`layer_types` must contain one entry per ModernBERT layer");
+            }
+            return Ok(matches!(
+                layer_types[index],
+                AttentionType::SlidingAttention
+            ));
+        }
+
+        let global_interval = self.global_attn_every_n_layers.unwrap_or(3);
+        if global_interval == 0 {
+            candle::bail!("`global_attn_every_n_layers` must be greater than zero");
+        }
+        Ok(!index.is_multiple_of(global_interval))
+    }
+
+    pub(super) fn rotary_inv_freqs(&self, device: &Device, local: bool) -> Result<Tensor> {
+        let dim = self.hidden_size / self.num_attention_heads;
+        let (attention_type, theta) = if local {
+            (
+                AttentionType::SlidingAttention,
+                self.local_rope_theta.unwrap_or(10_000.0),
+            )
+        } else {
+            (
+                AttentionType::FullAttention,
+                self.global_rope_theta.unwrap_or(160_000.0),
+            )
+        };
+        let params = self
+            .rope_parameters
+            .as_ref()
+            .and_then(|p| p.get(attention_type));
+        match params {
+            Some(params) => params.scale(get_inv_freqs(dim, params.rope_theta, device, None)?),
+            None => get_inv_freqs(dim, theta, device, None),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -303,6 +348,7 @@ struct ModernBertEncoderLayer {
     attn: ModernBertAttention,
     mlp_norm: LayerNormNoBias,
     mlp: ModernBertMLP,
+    use_local_attention: bool,
 
     span: tracing::Span,
 }
@@ -335,6 +381,7 @@ impl ModernBertEncoderLayer {
             attn,
             mlp_norm,
             mlp,
+            use_local_attention: config.use_local_attention(index)?,
             span,
         })
     }
@@ -374,8 +421,6 @@ impl ModernBertEncoderLayer {
 struct ModernBertEncoder {
     layers: Vec<ModernBertEncoderLayer>,
 
-    global_attn_every_n_layers: usize,
-
     span: tracing::Span,
 }
 
@@ -387,11 +432,7 @@ impl ModernBertEncoder {
 
         let span = tracing::span!(tracing::Level::TRACE, "encoder");
 
-        Ok(ModernBertEncoder {
-            layers,
-            global_attn_every_n_layers: config.global_attn_every_n_layers,
-            span,
-        })
+        Ok(ModernBertEncoder { layers, span })
     }
 
     fn forward(
@@ -406,10 +447,8 @@ impl ModernBertEncoder {
 
         let mut hidden_states = hidden_states.clone();
 
-        for (index, layer) in self.layers.iter().enumerate() {
-            let use_local_attention = index % self.global_attn_every_n_layers != 0;
-
-            let (attention_mask, rotary_cache) = if use_local_attention {
+        for layer in &self.layers {
+            let (attention_mask, rotary_cache) = if layer.use_local_attention {
                 (local_attention_mask, local_rotaray_cache)
             } else {
                 (global_attention_mask, global_rotaray_cache)
@@ -547,18 +586,8 @@ impl ModernBertModel {
 
         let attention_head_size = config.hidden_size / config.num_attention_heads;
 
-        let global_inv_freqs = get_inv_freqs(
-            attention_head_size,
-            config.global_rope_theta as f32,
-            vb.device(),
-            None,
-        )?;
-        let local_inv_freqs = get_inv_freqs(
-            attention_head_size,
-            config.local_rope_theta as f32,
-            vb.device(),
-            None,
-        )?;
+        let global_inv_freqs = config.rotary_inv_freqs(vb.device(), false)?;
+        let local_inv_freqs = config.rotary_inv_freqs(vb.device(), true)?;
 
         Ok(Self {
             embeddings,
@@ -877,12 +906,14 @@ mod tests {
             bos_token_id: 0,
             cls_token_id: 0,
             sep_token_id: 0,
-            global_rope_theta: 10_000.0,
+            global_rope_theta: Some(10_000.0),
             attention_bias: false,
             attention_dropout: 0.0,
-            global_attn_every_n_layers: 1,
+            global_attn_every_n_layers: Some(1),
+            layer_types: None,
             local_attention: 128,
-            local_rope_theta: 10_000.0,
+            local_rope_theta: Some(10_000.0),
+            rope_parameters: None,
             embedding_dropout: None,
             mlp_bias: None,
             mlp_dropout: None,
@@ -897,6 +928,47 @@ mod tests {
             reference_compile: None,
             num_labels: None,
         }
+    }
+
+    #[test]
+    fn modernbert_uses_native_rope_and_attention_pattern() -> Result<()> {
+        let mut config = cpu_test_config();
+        config.hidden_size = 8;
+        config.num_hidden_layers = 3;
+        config.global_rope_theta = Some(80_000.0);
+        config.local_rope_theta = Some(5_000.0);
+        config.global_attn_every_n_layers = Some(2);
+        let device = Device::Cpu;
+
+        let legacy_global = config.rotary_inv_freqs(&device, false)?.to_vec2::<f32>()?;
+        let legacy_local = config.rotary_inv_freqs(&device, true)?.to_vec2::<f32>()?;
+        assert!(config.use_local_attention(1)?);
+        assert!(!config.use_local_attention(2)?);
+
+        config.layer_types =
+            serde_json::from_str(r#"["full_attention", "full_attention", "sliding_attention"]"#)
+                .unwrap();
+        config.rope_parameters = serde_json::from_str(
+            r#"{
+                "full_attention": {"rope_type": "default", "rope_theta": 80000.0},
+                "sliding_attention": {"rope_type": "default", "rope_theta": 5000.0}
+            }"#,
+        )
+        .unwrap();
+        config.global_rope_theta = None;
+        config.local_rope_theta = None;
+
+        assert!(!config.use_local_attention(1)?);
+        assert!(config.use_local_attention(2)?);
+        assert_eq!(
+            config.rotary_inv_freqs(&device, false)?.to_vec2::<f32>()?,
+            legacy_global
+        );
+        assert_eq!(
+            config.rotary_inv_freqs(&device, true)?.to_vec2::<f32>()?,
+            legacy_local
+        );
+        Ok(())
     }
 
     #[test]
