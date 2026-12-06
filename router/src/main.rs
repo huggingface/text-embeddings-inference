@@ -35,7 +35,7 @@ struct Args {
     #[clap(long, env)]
     tokenization_workers: Option<usize>,
 
-    /// The dtype to be forced upon the model.
+    /// The dtype to be forced upon the model. With ONNX Runtime, int8 selects model_int8.onnx.
     #[clap(long, env, value_enum)]
     dtype: Option<DType>,
 

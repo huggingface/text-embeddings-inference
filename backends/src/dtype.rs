@@ -16,6 +16,8 @@ pub enum DType {
     Float32,
     #[cfg(feature = "python")]
     Bfloat16,
+    #[cfg(feature = "ort")]
+    Int8,
 }
 
 impl fmt::Display for DType {
@@ -31,6 +33,8 @@ impl fmt::Display for DType {
             DType::Float32 => write!(f, "float32"),
             #[cfg(feature = "python")]
             DType::Bfloat16 => write!(f, "bfloat16"),
+            #[cfg(feature = "ort")]
+            DType::Int8 => write!(f, "int8"),
         }
     }
 }
