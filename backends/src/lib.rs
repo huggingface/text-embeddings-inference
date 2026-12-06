@@ -26,7 +26,7 @@ use serde::Deserialize;
 use text_embeddings_backend_candle::CandleBackend;
 
 #[cfg(feature = "ort")]
-use text_embeddings_backend_ort::OrtBackend;
+use text_embeddings_backend_ort::{onnx_model_filename, OrtBackend};
 
 #[cfg(feature = "python")]
 use text_embeddings_backend_python::PythonBackend;
@@ -463,9 +463,11 @@ async fn init_backend(
 
     #[cfg(feature = "ort")]
     {
-        if let Some(api_repo) = api_repo.as_ref() {
+        if let (Some(api_repo), Some(filename)) =
+            (api_repo.as_ref(), onnx_model_filename(&dtype.to_string()))
+        {
             let start = std::time::Instant::now();
-            let model_files = download_onnx(api_repo.clone())
+            let model_files = download_onnx(api_repo.clone(), filename)
                 .await
                 .map_err(|err| BackendError::WeightsNotFound(err.to_string()))?;
             match model_files.is_empty() {
@@ -493,6 +495,7 @@ async fn init_backend(
         let backend = OrtBackend::new(&model_path, dtype.to_string(), model_type.clone());
         match backend {
             Ok(b) => return Ok(Box::new(b)),
+            Err(err) if matches!(dtype, DType::Int8) => return Err(err),
             Err(err) => {
                 tracing::error!("Could not start ORT backend: {err}");
                 backend_start_failed = true;
@@ -728,97 +731,122 @@ async fn download_safetensors(api: Arc<ApiRepo>) -> Result<Vec<PathBuf>, ApiErro
 }
 
 #[cfg(feature = "ort")]
-async fn download_onnx(api: Arc<ApiRepo>) -> Result<Vec<PathBuf>, ApiError> {
-    // TODO: Most likely all the download functions could benefit from the information defined in
-    // `info()` so that we just need to run the HTTP GET request once (and more efficiently
-    // download the required and existing files only).
-    let filenames = match api.info().await {
-        Ok(info) => Some(
-            info.siblings
-                .iter()
-                .filter_map(|s| {
-                    if s.rfilename.starts_with("model.onnx")
-                        || s.rfilename.starts_with("onnx/model.onnx")
-                    {
-                        Some(s.rfilename.to_string())
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<String>>(),
-        ),
-        Err(_) => None,
-    };
+fn onnx_artifacts<'a>(filenames: &[&'a str], filename: &str) -> Vec<&'a str> {
+    let nested = format!("onnx/{filename}");
+    for graph in [filename, nested.as_str()] {
+        if !filenames.contains(&graph) {
+            continue;
+        }
+        return filenames
+            .iter()
+            .copied()
+            .filter(|name| name.starts_with(graph))
+            .collect();
+    }
+    Vec::new()
+}
 
-    match filenames {
-        Some(files) if !files.is_empty() => {
-            let handles: Vec<_> = files
+#[cfg(feature = "ort")]
+async fn download_onnx(api: Arc<ApiRepo>, filename: &str) -> Result<Vec<PathBuf>, ApiError> {
+    if let Ok(info) = api.info().await {
+        let filenames = info
+            .siblings
+            .iter()
+            .map(|s| s.rfilename.as_str())
+            .collect::<Vec<_>>();
+        let artifacts = onnx_artifacts(&filenames, filename);
+        if !artifacts.is_empty() {
+            let handles = artifacts
                 .into_iter()
                 .map(|file| {
                     let api = Arc::clone(&api);
+                    let file = file.to_owned();
+                    let is_graph = file.ends_with(filename);
                     tokio::spawn(async move {
-                        tracing::info!("Downloading `{}`", file);
-                        let time = std::time::Instant::now();
+                        tracing::info!("Downloading `{file}`");
                         match api.get(&file).await {
-                            Ok(f) => {
-                                tracing::info!(
-                                    "Successfully downloaded `{}` in {} s",
-                                    file,
-                                    time.elapsed().as_secs_f32()
-                                );
-                                Some(f)
-                            }
+                            Ok(path) => Ok(Some(path)),
+                            Err(err) if is_graph => Err(err),
                             Err(err) => {
                                 tracing::warn!("Could not download `{file}`: {err}");
-                                None
+                                Ok(None)
                             }
                         }
                     })
                 })
-                .collect();
-
-            let mut downloaded_files = Vec::<PathBuf>::with_capacity(handles.len());
+                .collect::<Vec<_>>();
+            let mut downloaded = Vec::with_capacity(handles.len());
             for handle in handles {
-                match handle.await {
-                    Ok(Some(f)) => downloaded_files.push(f),
-                    _ => (),
+                if let Some(path) = handle.await?? {
+                    downloaded.push(path);
                 }
             }
-            Ok(downloaded_files)
+            return Ok(downloaded);
         }
-        _ => {
-            let mut downloaded_files = Vec::<PathBuf>::new();
+    }
 
-            tracing::info!("Downloading `onnx/model.onnx`");
-            match api.get("onnx/model.onnx").await {
-                Ok(p) => downloaded_files.push(p),
-                Err(err) => {
-                    tracing::warn!("Could not download `onnx/model.onnx`: {err}");
-                    tracing::info!("Downloading `model.onnx`");
-
-                    match api.get("model.onnx").await {
-                        Ok(p) => downloaded_files.push(p),
-                        Err(err) => tracing::warn!("Could not download `model.onnx`: {err}"),
-                    };
-                }
-            };
-
-            tracing::info!("Downloading `onnx/model.onnx_data`");
-            match api.get("onnx/model.onnx_data").await {
-                Ok(p) => downloaded_files.push(p),
-                Err(err) => {
-                    tracing::warn!("Could not download `onnx/model.onnx_data`: {err}");
-                    tracing::info!("Downloading `model.onnx_data`");
-
-                    match api.get("model.onnx_data").await {
-                        Ok(p) => downloaded_files.push(p),
-                        Err(err) => tracing::warn!("Could not download `model.onnx_data`: {err}"),
-                    }
-                }
+    // Some mirrors do not implement repository metadata. Locate the selected graph directly.
+    for graph in [filename.to_owned(), format!("onnx/{filename}")] {
+        tracing::info!("Downloading `{graph}`");
+        if let Ok(file) = api.get(&graph).await {
+            let mut downloaded = vec![file];
+            if let Ok(data) = api.get(&format!("{graph}_data")).await {
+                downloaded.push(data);
             }
-
-            Ok(downloaded_files)
+            return Ok(downloaded);
         }
+    }
+    Ok(Vec::new())
+}
+
+#[cfg(all(test, feature = "ort"))]
+mod onnx_tests {
+    use super::{init_backend, onnx_artifacts, DType, ModelType, OtlpProtocol};
+
+    #[tokio::test]
+    async fn missing_int8_graph_reports_the_selected_filename() {
+        let model_path =
+            std::env::temp_dir().join(format!("tei-missing-int8-{}", rand::random::<u64>()));
+        let error = init_backend(
+            model_path,
+            None,
+            DType::Int8,
+            ModelType::Classifier,
+            None,
+            String::new(),
+            None,
+            String::new(),
+            OtlpProtocol::Grpc,
+        )
+        .await
+        .err()
+        .expect("the selected graph is missing");
+        assert!(error.to_string().contains("model_int8.onnx"), "{error}");
+    }
+
+    #[test]
+    fn selects_only_the_requested_graph_and_its_sidecars() {
+        let files = [
+            "onnx/model.onnx",
+            "onnx/model.onnx_data",
+            "onnx/model.onnx_data_0",
+            "onnx/model_int8.onnx",
+            "onnx/model_int8.onnx_data",
+        ];
+        assert_eq!(onnx_artifacts(&files, "model.onnx"), &files[..3]);
+        assert_eq!(onnx_artifacts(&files, "model_int8.onnx"), &files[3..]);
+        assert!(onnx_artifacts(&files, "model_fp16.onnx").is_empty());
+    }
+
+    #[test]
+    fn root_graph_takes_precedence_without_mixing_sidecars() {
+        let files = [
+            "onnx/model.onnx",
+            "onnx/model.onnx_data",
+            "model.onnx",
+            "model.onnx_data",
+        ];
+        assert_eq!(onnx_artifacts(&files, "model.onnx"), &files[2..]);
     }
 }
 

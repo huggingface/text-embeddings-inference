@@ -606,6 +606,9 @@ RUSTFLAGS='' cargo install --path router -F ort
 
 This does not cross-compile the application or change the requirements of prebuilt backend libraries.
 
+With the ONNX Runtime backend, use `--dtype int8` to select a pre-exported `model_int8.onnx`
+from the model directory or its `onnx/` subdirectory. The default selects `model.onnx`.
+
 You can now launch Text Embeddings Inference on CPU with:
 
 ```shell

@@ -113,17 +113,26 @@ pub struct OrtBackend {
     pool: Pool,
 }
 
+/// Name of the exported graph selected by the serving dtype.
+pub fn onnx_model_filename(dtype: &str) -> Option<&'static str> {
+    match dtype {
+        "float32" => Some("model.onnx"),
+        "int8" => Some("model_int8.onnx"),
+        _ => None,
+    }
+}
+
 impl OrtBackend {
     pub fn new(
         model_path: &Path,
         dtype: String,
         model_type: ModelType,
     ) -> Result<Self, BackendError> {
-        if dtype != "float32" {
-            return Err(BackendError::Start(format!(
-                "Dtype {dtype} is not supported for `ort`, only float32."
-            )));
-        };
+        let filename = onnx_model_filename(&dtype).ok_or_else(|| {
+            BackendError::Start(format!(
+                "Dtype {dtype} is not supported for `ort`; use float32 or int8."
+            ))
+        })?;
 
         let pool = match model_type {
             ModelType::Classifier => Pool::Cls,
@@ -137,13 +146,15 @@ impl OrtBackend {
             },
         };
 
-        let onnx_path = {
-            let default_path = model_path.join("model.onnx");
-            match default_path.exists() {
-                true => default_path,
-                false => model_path.join("onnx/model.onnx"),
-            }
-        };
+        let onnx_path = [
+            model_path.join(filename),
+            model_path.join("onnx").join(filename),
+        ]
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            BackendError::WeightsNotFound(format!("Expected {filename} or onnx/{filename}."))
+        })?;
 
         let config: Config = {
             let content = std::fs::read_to_string(model_path.join("config.json"))
