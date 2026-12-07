@@ -10,7 +10,6 @@ use crate::layers::{HiddenAct, LayerNorm, Linear};
 use crate::models::Model;
 
 pub type Id2Label = HashMap<String, String>;
-pub type Label2Id = HashMap<String, u32>;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct DebertaV2Config {
@@ -39,7 +38,6 @@ pub struct DebertaV2Config {
     pub conv_groups: Option<usize>,
     pub conv_act: Option<String>,
     pub id2label: Option<Id2Label>,
-    pub label2id: Option<Label2Id>,
     pub pooler_hidden_act: Option<HiddenAct>,
     pub pooler_hidden_size: Option<usize>,
 }
@@ -1502,5 +1500,34 @@ impl Model for DebertaV2Model {
                 classifier.forward(&pooled_embeddings)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_accepts_label2id_class_indices_saved_as_strings() {
+        let config: DebertaV2Config = serde_json::from_value(serde_json::json!({
+            "vocab_size": 8,
+            "hidden_size": 4,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "intermediate_size": 4,
+            "hidden_act": "gelu",
+            "max_position_embeddings": 8,
+            "type_vocab_size": 0,
+            "initializer_range": 0.02,
+            "layer_norm_eps": 1e-7,
+            "relative_attention": true,
+            "max_relative_positions": -1,
+            "position_biased_input": false,
+            "pos_att_type": "p2c|c2p",
+            "id2label": {"0": "negative", "1": "positive"},
+            "label2id": {"negative": "0", "positive": "1"},
+        }))
+        .unwrap();
+        assert_eq!(config.id2label.map(|id2label| id2label.len()), Some(2));
     }
 }

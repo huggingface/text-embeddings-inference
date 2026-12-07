@@ -497,9 +497,44 @@ pub struct ModelConfig {
     #[serde(default)]
     pub pad_token_id: Option<usize>,
     pub id2label: Option<HashMap<String, String>>,
+    #[serde(default, deserialize_with = "deserialize_label2id")]
     pub label2id: Option<HashMap<String, usize>>,
     pub problem_type: Option<String>,
     pub auto_map: Option<HashMap<String, String>>,
+}
+
+// NOTE: some training scripts save the class indices as strings, which Transformers loads, see
+// https://huggingface.co/philschmid/tiny-bert-sst2-distilled/blob/874eb28543ea7a7df80b6158bbf772d203efcab6/config.json#L17-L20
+fn deserialize_label2id<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<HashMap<String, usize>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged, expecting = "`label2id` values must be class indices")]
+    enum ClassIndex {
+        Integer(usize),
+        String(String),
+    }
+
+    let label2id = Option::<HashMap<String, ClassIndex>>::deserialize(deserializer)?;
+    label2id
+        .map(|label2id| {
+            label2id
+                .into_iter()
+                .map(|(label, index)| match index {
+                    ClassIndex::Integer(index) => Ok((label, index)),
+                    ClassIndex::String(index) => match index.parse() {
+                        Ok(index) => Ok((label, index)),
+                        Err(_) => Err(serde::de::Error::custom(format!(
+                            "invalid class index `{index}` for label `{label}` in `label2id`"
+                        ))),
+                    },
+                })
+                .collect()
+        })
+        .transpose()
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -817,6 +852,42 @@ mod metadata_tests {
         for value in [json!({}), json!({"max_seq_length": null})] {
             let config: STConfig = serde_json::from_value(value).unwrap();
             assert_eq!(config.max_seq_length, None);
+        }
+    }
+
+    fn classifier_config(label2id: Option<serde_json::Value>) -> serde_json::Result<ModelConfig> {
+        let mut config = json!({
+            "architectures": ["BertForSequenceClassification"],
+            "model_type": "bert",
+            "id2label": {"0": "negative", "1": "positive"},
+        });
+        if let Some(label2id) = label2id {
+            config["label2id"] = label2id;
+        }
+        serde_json::from_value(config)
+    }
+
+    #[test]
+    fn label2id_accepts_class_indices_saved_as_strings() {
+        // The second shape is the one in `philschmid/tiny-bert-sst2-distilled`
+        let expected = HashMap::from([("negative".to_string(), 0), ("positive".to_string(), 1)]);
+        for label2id in [
+            json!({"negative": 0, "positive": 1}),
+            json!({"negative": "0", "positive": "1"}),
+        ] {
+            let config = classifier_config(Some(label2id)).unwrap();
+            assert_eq!(config.label2id, Some(expected.clone()));
+        }
+    }
+
+    #[test]
+    fn label2id_can_be_omitted_but_not_hold_other_values() {
+        for label2id in [None, Some(json!(null))] {
+            assert_eq!(classifier_config(label2id).unwrap().label2id, None);
+        }
+        for class_id in [json!("negative"), json!("-1"), json!(-1), json!(0.5)] {
+            let err = classifier_config(Some(json!({"negative": class_id}))).unwrap_err();
+            assert!(err.to_string().contains("`label2id`"), "{err}");
         }
     }
 }
