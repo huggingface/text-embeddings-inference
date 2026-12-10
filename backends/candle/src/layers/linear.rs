@@ -76,9 +76,9 @@ impl Linear {
         } else {
             let (x, w) = match x.dims() {
                 &[bsize, _, _] => (x, self.weight.broadcast_left(bsize)?.t()?),
-                // Metal devices require contiguous tensors for 2D matrix multiplication apparently
-                _ if matches!(x.device(), Device::Metal(_)) => (&x.contiguous()?, self.weight.t()?),
-                _ => (x, self.weight.t()?),
+                // Metal requires contiguous 2D inputs, and BLAS-backed CPU matmul rejects
+                // row-strided left-hand inputs such as CLS-pooled embeddings.
+                _ => (&x.contiguous()?, self.weight.t()?),
             };
             let x = x.matmul(&w)?;
 
@@ -99,5 +99,43 @@ impl Linear {
                 Ok(x)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle::IndexOp;
+
+    #[test]
+    fn linear_accepts_strided_2d_cls_pooling_input() -> Result<()> {
+        // Without `.contiguous()` in the 2D arm, a batched CLS view fails on CPU with
+        // `accelerate` or `mkl`. The default CPU matmul accepts the strided layout and
+        // passes either way.
+        let device = &Device::Cpu;
+        let t =
+            Tensor::from_iter((1..=24).map(|value| value as f32), device)?.reshape((2, 3, 4))?;
+        let x = t.i((.., 0))?;
+        assert!(!x.is_contiguous());
+
+        let weight = Tensor::new(
+            &[
+                [1.0f32, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, -1.0, 2.0, 1.0],
+            ],
+            device,
+        )?;
+        let bias = Tensor::new(&[1.0f32, 2.0, 3.0, 4.0, 5.0], device)?;
+        let layer = Linear::new(weight, Some(bias), None);
+
+        let actual = layer.forward(&x)?.to_vec2::<f32>()?;
+        let expected = layer.forward(&x.contiguous()?)?.to_vec2::<f32>()?;
+        assert_eq!(actual, expected);
+        assert_eq!(actual[0], [2.0, 4.0, 6.0, 8.0, 14.0]);
+        assert_eq!(actual[1], [14.0, 16.0, 18.0, 20.0, 50.0]);
+        Ok(())
     }
 }
