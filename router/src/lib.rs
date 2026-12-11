@@ -165,25 +165,7 @@ pub async fn run(
             .as_ref()
             .is_some_and(|m| m.get("AutoModel") == Some(&"modeling_qwen.Qwen2Model".to_string()))
     {
-        tracing::warn!("Model is detected as a Qwen2 model with remote code. Adding a post processor manually as the tokenizer.json does not contain a post processor.");
-        let template = TemplateProcessing::builder()
-            .try_single("$A:0 <|endoftext|>:0")
-            .unwrap()
-            .try_pair("$A:0 <|endoftext|>:0 $B:1 <|endoftext|>:1")
-            .unwrap()
-            .special_tokens(vec![("<|endoftext|>", 151643)])
-            .build()
-            .unwrap();
-        match tokenizer.get_post_processor() {
-            None => tokenizer.with_post_processor(Some(template)),
-            Some(post_processor) => {
-                let post_processor = Sequence::new(vec![
-                    post_processor.clone(),
-                    PostProcessorWrapper::Template(template),
-                ]);
-                tokenizer.with_post_processor(Some(post_processor))
-            }
-        };
+        add_qwen2_post_processor(&mut tokenizer);
     }
 
     // Position IDs offset. Used for Roberta and camembert.
@@ -484,6 +466,34 @@ fn get_backend_model_type(
     Ok(text_embeddings_backend::ModelType::Embedding(pool))
 }
 
+fn add_qwen2_post_processor(tokenizer: &mut Tokenizer) {
+    let template = TemplateProcessing::builder()
+        .try_single("$A:0 <|endoftext|>:0")
+        .unwrap()
+        .try_pair("$A:0 <|endoftext|>:0 $B:1 <|endoftext|>:1")
+        .unwrap()
+        .special_tokens(vec![("<|endoftext|>", 151643)])
+        .build()
+        .unwrap();
+    match tokenizer.get_post_processor() {
+        Some(PostProcessorWrapper::Template(existing)) if *existing == template => {
+            tracing::info!("Model is detected as a Qwen2 model with remote code. Keeping the template post processor of the tokenizer.json.");
+        }
+        None => {
+            tracing::warn!("Model is detected as a Qwen2 model with remote code. Adding a post processor manually as the tokenizer.json does not contain a post processor.");
+            tokenizer.with_post_processor(Some(template));
+        }
+        Some(post_processor) => {
+            tracing::warn!("Model is detected as a Qwen2 model with remote code. Adding a post processor manually after the one in the tokenizer.json.");
+            let post_processor = Sequence::new(vec![
+                post_processor.clone(),
+                PostProcessorWrapper::Template(template),
+            ]);
+            tokenizer.with_post_processor(Some(post_processor));
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ModelConfig {
     pub architectures: Vec<String>,
@@ -762,6 +772,7 @@ impl From<ResponseMetadata> for HeaderMap {
 mod metadata_tests {
     use super::*;
     use serde_json::json;
+    use tokenizers::processors::byte_level::ByteLevel;
 
     #[test]
     fn legacy_pooling_modes_are_preserved() {
@@ -817,6 +828,63 @@ mod metadata_tests {
         for value in [json!({}), json!({"max_seq_length": null})] {
             let config: STConfig = serde_json::from_value(value).unwrap();
             assert_eq!(config.max_seq_length, None);
+        }
+    }
+
+    fn qwen2_ids(post_processor: Option<PostProcessorWrapper>) -> Vec<u32> {
+        let mut tokenizer: Tokenizer = serde_json::from_value(json!({
+            "model": {"type": "WordLevel", "vocab": {"hello": 0, "world": 1}, "unk_token": "[UNK]"},
+            "pre_tokenizer": {"type": "Whitespace"}
+        }))
+        .unwrap();
+        tokenizer.with_post_processor(post_processor);
+        add_qwen2_post_processor(&mut tokenizer);
+        let encoding = tokenizer.encode("hello world", true).unwrap();
+        encoding.get_ids().to_vec()
+    }
+
+    #[test]
+    fn qwen2_template_post_processor_is_kept() {
+        // The post processor in the tokenizer.json of `NovaSearch/stella_en_1.5B_v5`
+        let template = serde_json::from_value(json!({
+            "type": "TemplateProcessing",
+            "single": [
+                {"Sequence": {"id": "A", "type_id": 0}},
+                {"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}}
+            ],
+            "pair": [
+                {"Sequence": {"id": "A", "type_id": 0}},
+                {"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}},
+                {"Sequence": {"id": "B", "type_id": 1}},
+                {"SpecialToken": {"id": "<|endoftext|>", "type_id": 1}}
+            ],
+            "special_tokens": {
+                "<|endoftext|>": {
+                    "id": "<|endoftext|>", "ids": [151643], "tokens": ["<|endoftext|>"]
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(qwen2_ids(Some(template)), [0, 1, 151643]);
+    }
+
+    #[test]
+    fn qwen2_template_is_added_when_not_in_tokenizer_json() {
+        // The post processor in the tokenizer.json of `Alibaba-NLP/gte-Qwen2-*-instruct`
+        let byte_level = ByteLevel::new(false, false, false);
+        let template_without_eos = TemplateProcessing::builder()
+            .try_single("$A:0")
+            .unwrap()
+            .try_pair("$A:0 $B:1")
+            .unwrap()
+            .build()
+            .unwrap();
+        for post_processor in [
+            None,
+            Some(PostProcessorWrapper::ByteLevel(byte_level)),
+            Some(PostProcessorWrapper::Template(template_without_eos)),
+        ] {
+            assert_eq!(qwen2_ids(post_processor), [0, 1, 151643]);
         }
     }
 }
