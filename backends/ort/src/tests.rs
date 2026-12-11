@@ -31,6 +31,7 @@ fn backend(graph: &[u8], padding_side: PaddingSide, pool: Pool) -> OrtBackend {
         position_ids: false,
         past_key_values: None,
         pool,
+        dense_layers: Vec::new(),
     }
 }
 
@@ -165,5 +166,190 @@ fn config_names_are_resolved_for_past_key_values() {
         config.past_key_values_shape(),
         Err(BackendError::Start(message))
             if message.contains("`num_hidden_layers` or `n_layer` is required")
+    ));
+}
+
+/// Writes the Dense module `name` (`out` x `in` weights, optional bias) under `dir`
+fn write_dense(
+    dir: &std::path::Path,
+    name: &str,
+    activation: Option<&str>,
+    weight: (&[f32], usize, usize),
+    bias: Option<&[f32]>,
+    dtype: safetensors::Dtype,
+) {
+    let (weight, out_features, in_features) = weight;
+    std::fs::create_dir_all(dir.join(name)).unwrap();
+    let config = serde_json::json!({
+        "in_features": in_features,
+        "out_features": out_features,
+        "bias": bias.is_some(),
+        "activation_function": activation,
+    });
+    std::fs::write(dir.join(name).join("config.json"), config.to_string()).unwrap();
+
+    let bytes = |values: &[f32]| -> Vec<u8> {
+        match dtype {
+            safetensors::Dtype::F16 => values
+                .iter()
+                .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                .collect(),
+            safetensors::Dtype::BF16 => values
+                .iter()
+                .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                .collect(),
+            _ => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        }
+    };
+    let (weight, bias) = (bytes(weight), bias.map(bytes));
+    let view =
+        |shape: Vec<usize>, data| safetensors::tensor::TensorView::new(dtype, shape, data).unwrap();
+    let mut tensors = vec![(
+        "linear.weight",
+        view(vec![out_features, in_features], &weight),
+    )];
+    if let Some(bias) = &bias {
+        tensors.push(("linear.bias", view(vec![out_features], bias)));
+    }
+    safetensors::serialize_to_file(tensors, &None, &dir.join(name).join("model.safetensors"))
+        .unwrap();
+}
+
+fn model_dir(graph: &[u8]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("model.onnx"), graph).unwrap();
+    std::fs::write(dir.path().join("config.json"), r#"{"pad_token_id": 0}"#).unwrap();
+    dir
+}
+
+async fn start(dir: &std::path::Path, layers: &[&str]) -> Result<OrtBackend, BackendError> {
+    OrtBackend::new(
+        dir,
+        "float32".to_string(),
+        ModelType::Embedding(Pool::Mean),
+        async { Ok(layers.iter().map(|&path| path.to_owned()).collect()) },
+    )
+    .await
+}
+
+fn assert_close(embeddings: &Embeddings, row: usize, expected: &[f32]) {
+    let Some(Embedding::Pooled(actual)) = embeddings.get(&row) else {
+        panic!("Expected pooled embedding for row {row}");
+    };
+    assert_eq!(actual.len(), expected.len(), "row {row}: {actual:?}");
+    for (a, e) in actual.iter().zip(expected) {
+        assert!(
+            (a - e).abs() < 1e-6,
+            "row {row}: {actual:?} != {expected:?}"
+        );
+    }
+}
+
+const TANH: &str = "torch.nn.modules.activation.Tanh";
+
+fn write_first_dense(dir: &std::path::Path, activation: Option<&str>, dtype: safetensors::Dtype) {
+    write_dense(
+        dir,
+        "2_Dense",
+        activation,
+        (&[0.5, 0.25, 0.125, -0.5, 0.0, 1.0], 3, 2),
+        Some(&[0.5, -0.25, 0.0]),
+        dtype,
+    );
+}
+
+#[tokio::test]
+async fn dense_module_is_applied_to_the_pooled_embeddings() {
+    use safetensors::Dtype::{BF16, F16, F32};
+
+    for (activation, dtype) in [
+        (Some(TANH), F32),
+        (Some("torch.nn.modules.linear.Identity"), F16),
+        (None, BF16),
+    ] {
+        let dir = model_dir(TOKEN_OUTPUT);
+        write_first_dense(dir.path(), activation, dtype);
+        let backend = start(dir.path(), &["2_Dense"]).await.unwrap();
+        let embeddings = backend.embed(batch(vec![0, 1], vec![2])).unwrap();
+        // The graph's token vectors mean-pool to [3, 1] and [4.5, 1].
+        let expected = [[2.25, -0.375, 1.0], [3.0, -0.1875, 1.0]];
+        for (row, values) in expected.into_iter().enumerate() {
+            let values = if activation == Some(TANH) {
+                values.map(f32::tanh)
+            } else {
+                values
+            };
+            assert_close(&embeddings, row, &values);
+        }
+        assert_raw(&embeddings, 2, &[2.0]);
+    }
+}
+
+#[tokio::test]
+async fn sentence_embedding_output_skips_dense_resolution() {
+    let dir = model_dir(POOLED_OUTPUT);
+    let backend = OrtBackend::new(
+        dir.path(),
+        "float32".to_string(),
+        ModelType::Embedding(Pool::Mean),
+        async { panic!("Graph-pooled embeddings do not need external Dense modules") },
+    )
+    .await
+    .unwrap();
+    let pooled = backend.embed(batch(vec![0, 1, 2], vec![])).unwrap();
+    assert_pooled(&pooled, 0, &[9.0, 3.0]);
+    assert_pooled(&pooled, 2, &[2.0, 1.0]);
+}
+
+#[tokio::test]
+async fn pytorch_only_dense_weights_are_reported_as_unsupported() {
+    let dir = model_dir(TOKEN_OUTPUT);
+    let dense = dir.path().join("2_Dense");
+    std::fs::create_dir(&dense).unwrap();
+    std::fs::write(
+        dense.join("config.json"),
+        r#"{"in_features":2,"out_features":3,"bias":false}"#,
+    )
+    .unwrap();
+
+    std::fs::write(dense.join("pytorch_model.bin"), b"not read").unwrap();
+    let result = start(dir.path(), &["2_Dense"]).await;
+    assert!(matches!(
+        result,
+        Err(BackendError::Start(message)) if message.contains("`pytorch_model.bin`") && message.contains("only supports `model.safetensors`")
+    ));
+}
+
+#[tokio::test]
+async fn dense_modules_are_applied_in_order_and_without_bias() {
+    let dir = model_dir(TOKEN_OUTPUT);
+    write_first_dense(dir.path(), None, safetensors::Dtype::F32);
+    write_dense(
+        dir.path(),
+        "3_Dense",
+        Some(TANH),
+        (&[1.0, 0.0, 1.0, 0.0, 1.0, -1.0], 2, 3),
+        None,
+        safetensors::Dtype::F32,
+    );
+    let backend = start(dir.path(), &["2_Dense", "3_Dense"]).await.unwrap();
+    // The first layer maps [3, 1] to [2.25, -0.375, 1.0].
+    let pooled = backend.embed(batch(vec![0], vec![])).unwrap();
+    assert_close(&pooled, 0, &[f32::tanh(3.25), f32::tanh(-1.375)]);
+}
+
+#[tokio::test]
+async fn dense_resolution_error_stops_host_pooled_graph() {
+    let dir = model_dir(TOKEN_OUTPUT);
+    let result = OrtBackend::new(
+        dir.path(),
+        "float32".to_string(),
+        ModelType::Embedding(Pool::Mean),
+        async { Err(BackendError::WeightsNotFound("no_such_Dense".to_string())) },
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(BackendError::WeightsNotFound(message)) if message == "no_such_Dense"
     ));
 }

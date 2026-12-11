@@ -125,9 +125,8 @@ struct Args {
     /// convert the pooled embeddings into different dimensions, available as `2_Dense_<dims>` e.g.
     /// https://huggingface.co/NovaSearch/stella_en_400M_v5.
     ///
-    /// Note that this argument is optional, only required to be set if there is no `modules.json`
-    /// file or when you want to override a single Dense module path, only when running with the
-    /// `candle` backend.
+    /// Overrides one Dense module declared in `modules.json` when running with the `candle` backend or
+    /// when the `ort` backend performs pooling outside the ONNX graph.
     #[clap(long, env)]
     dense_path: Option<String>,
 

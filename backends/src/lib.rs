@@ -19,7 +19,7 @@ pub use text_embeddings_backend_core::{
 mod dtype;
 pub use crate::dtype::DType;
 
-#[cfg(feature = "candle")]
+#[cfg(any(feature = "candle", feature = "ort"))]
 use serde::Deserialize;
 
 #[cfg(feature = "candle")]
@@ -446,6 +446,32 @@ impl Backend {
     }
 }
 
+#[cfg(any(feature = "candle", feature = "ort"))]
+async fn resolve_dense_paths(
+    model_path: &std::path::Path,
+    api_repo: Option<&ApiRepo>,
+    dense_path: Option<&str>,
+) -> Result<Vec<String>, BackendError> {
+    if let Some(api_repo) = api_repo {
+        let start = std::time::Instant::now();
+        let paths = download_dense_modules(api_repo, dense_path.map(str::to_owned))
+            .await
+            .map_err(|err| BackendError::WeightsNotFound(err.to_string()))?;
+        tracing::info!("Dense modules downloaded in {:?}", start.elapsed());
+        return Ok(paths);
+    }
+
+    let modules_json_path = model_path.join("modules.json");
+    match parse_dense_paths_from_modules(&modules_json_path).await {
+        Ok(paths) => Ok(select_dense_paths(paths, dense_path)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(err) => {
+            tracing::warn!("Failed to parse local modules.json: {err}");
+            Ok(vec![])
+        }
+    }
+}
+
 #[allow(unused, clippy::too_many_arguments)]
 async fn init_backend(
     model_path: PathBuf,
@@ -460,6 +486,15 @@ async fn init_backend(
 ) -> Result<Box<dyn CoreBackend + Send>, BackendError> {
     let mut backend_start_failed = false;
     let api_repo = api_repo.map(Arc::new);
+
+    #[cfg(any(feature = "candle", feature = "ort"))]
+    let dense_paths = tokio::sync::OnceCell::new();
+    #[cfg(any(feature = "candle", feature = "ort"))]
+    let resolve_dense = || {
+        dense_paths.get_or_init(|| {
+            resolve_dense_paths(&model_path, api_repo.as_deref(), dense_path.as_deref())
+        })
+    };
 
     #[cfg(feature = "ort")]
     {
@@ -490,9 +525,13 @@ async fn init_backend(
             }
         }
 
-        let backend = OrtBackend::new(&model_path, dtype.to_string(), model_type.clone());
+        let backend = OrtBackend::new(&model_path, dtype.to_string(), model_type.clone(), async {
+            resolve_dense().await.clone()
+        })
+        .await;
         match backend {
             Ok(b) => return Ok(Box::new(b)),
+            Err(err @ BackendError::WeightsNotFound(_)) => return Err(err),
             Err(err) => {
                 tracing::error!("Could not start ORT backend: {err}");
                 backend_start_failed = true;
@@ -519,55 +558,12 @@ async fn init_backend(
     if cfg!(feature = "candle") {
         #[cfg(feature = "candle")]
         {
-            let dense_paths = if let Some(api_repo) = api_repo.as_ref() {
-                let start = std::time::Instant::now();
-                let dense_paths = download_dense_modules(api_repo, dense_path)
-                    .await
-                    .map_err(|err| BackendError::WeightsNotFound(err.to_string()))?;
-                tracing::info!("Dense modules downloaded in {:?}", start.elapsed());
-                Some(dense_paths)
-            } else {
-                // TODO(alvarobartt): eventually detach the Sentence Transformers module handling
-                // to prevent from duplicated code here and there
-                // For local models, try to parse modules.json and handle dense_path logic
-                let modules_json_path = model_path.join("modules.json");
-                if modules_json_path.exists() {
-                    match parse_dense_paths_from_modules(&modules_json_path).await {
-                        Ok(module_paths) => match module_paths.len() {
-                            0 => Some(vec![]),
-                            1 => {
-                                let path_to_use = if let Some(ref user_path) = dense_path {
-                                    if user_path != &module_paths[0] {
-                                        tracing::info!("`{}` found in `modules.json`, but using provided `--dense-path={user_path}` instead", module_paths[0]);
-                                    }
-                                    user_path.clone()
-                                } else {
-                                    module_paths[0].clone()
-                                };
-                                Some(vec![path_to_use])
-                            }
-                            _ => {
-                                if dense_path.is_some() {
-                                    tracing::warn!("A value for `--dense-path` was provided, but since there's more than one subsequent Dense module, then the provided value will be ignored.");
-                                }
-                                Some(module_paths)
-                            }
-                        },
-                        Err(err) => {
-                            tracing::warn!("Failed to parse local modules.json: {err}");
-                            None
-                        }
-                    }
-                } else {
-                    None
-                }
-            };
-
+            let dense_paths = resolve_dense().await.clone()?;
             let backend = CandleBackend::new(
                 &model_path,
                 dtype.to_string(),
                 model_type.clone(),
-                dense_paths,
+                Some(dense_paths),
             );
             match backend {
                 Ok(b) => return Ok(Box::new(b)),
@@ -822,7 +818,7 @@ async fn download_onnx(api: Arc<ApiRepo>) -> Result<Vec<PathBuf>, ApiError> {
     }
 }
 
-#[cfg(feature = "candle")]
+#[cfg(any(feature = "candle", feature = "ort"))]
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 enum ModuleType {
     #[serde(rename = "sentence_transformers.models.Dense")]
@@ -840,7 +836,7 @@ enum ModuleType {
     Transformer,
 }
 
-#[cfg(feature = "candle")]
+#[cfg(any(feature = "candle", feature = "ort"))]
 #[derive(Debug, Clone, Deserialize)]
 struct ModuleConfig {
     #[allow(dead_code)]
@@ -852,13 +848,13 @@ struct ModuleConfig {
     module_type: ModuleType,
 }
 
-#[cfg(feature = "candle")]
+#[cfg(any(feature = "candle", feature = "ort"))]
 async fn download_file(api: &ApiRepo, file_path: &str) -> Result<PathBuf, ApiError> {
     tracing::info!("Downloading `{}`", file_path);
     api.get(file_path).await
 }
 
-#[cfg(feature = "candle")]
+#[cfg(any(feature = "candle", feature = "ort"))]
 async fn parse_dense_paths_from_modules(
     modules_path: &PathBuf,
 ) -> Result<Vec<String>, std::io::Error> {
@@ -873,94 +869,51 @@ async fn parse_dense_paths_from_modules(
         .collect::<Vec<String>>())
 }
 
-#[cfg(feature = "candle")]
+#[cfg(any(feature = "candle", feature = "ort"))]
+fn select_dense_paths(mut paths: Vec<String>, dense_path: Option<&str>) -> Vec<String> {
+    match (dense_path, paths.as_mut_slice()) {
+        (Some(override_path), [path]) if path.as_str() != override_path => {
+            tracing::info!("`{path}` found in `modules.json`, but using provided `--dense-path={override_path}` instead");
+            *path = override_path.to_owned();
+        }
+        (Some(_), [_, _, ..]) => {
+            tracing::warn!("A value for `--dense-path` was provided, but since there's more than one subsequent Dense module, then the provided value will be ignored.");
+        }
+        _ => {}
+    }
+    paths
+}
+
+#[cfg(any(feature = "candle", feature = "ort"))]
 #[instrument(skip_all)]
 pub async fn download_dense_modules(
     api: &ApiRepo,
     dense_path: Option<String>,
 ) -> Result<Vec<String>, ApiError> {
-    match download_file(api, "modules.json").await {
-        Ok(modules_path) => {
-            // If `modules.json` exists, then parse it to capture the Dense modules
-            match parse_dense_paths_from_modules(&modules_path).await {
-                Ok(module_paths) => {
-                    match module_paths.len() {
-                        0 => Ok(vec![]),
-                        // NOTE: if there's only a single Dense module defined i.e., there are
-                        // no sequential Dense modules to be applied, then the one defined in
-                        // `modules.json` will be downloaded, unless the user has specified
-                        // another valid `--dense-path` (that exists in the repository), e.g.
-                        // defualt might be set to `2_Dense_1024/`, but the user might want to
-                        // use `2_Dense/` instead (see https://huggingface.co/NovaSearch/stella_en_400M_v5)
-                        1 => {
-                            let path_to_use = if let Some(ref user_path) = dense_path {
-                                if user_path != &module_paths[0] {
-                                    tracing::info!("`{}` found in `modules.json`, but using provided `--dense-path={user_path}` instead", module_paths[0]);
-                                }
-                                user_path.clone()
-                            } else {
-                                module_paths[0].clone()
-                            };
-
-                            download_dense_module(api, &path_to_use)
-                                .await
-                                .map_err(|err| {
-                                    tracing::error!(
-                                        "Failed to download dense module {}: {}",
-                                        path_to_use,
-                                        err
-                                    );
-                                    err
-                                })?;
-                            Ok(vec![path_to_use])
-                        }
-                        // NOTE: in any other case i.e., more than 1 Dense module, then download
-                        // them all, and then sort them to ensure those are applied sequentially
-                        _ => {
-                            if dense_path.is_some() {
-                                tracing::warn!("A value for `--dense-path` was provided, but since there's more than one subsequent Dense module, then the provided value will be ignored.");
-                            }
-
-                            for module_path in &module_paths {
-                                // NOTE: since the Dense modules here are specified in the
-                                // `modules.json` file, then fail if any of those cannot be
-                                // downloaded
-                                download_dense_module(api, module_path)
-                                    .await
-                                    .map_err(|err| {
-                                        tracing::error!(
-                                            "Failed to download `{module_path}` file: {err}"
-                                        );
-                                        err
-                                    })?;
-                            }
-                            Ok(module_paths)
-                        }
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!("`modules.json` could be downloaded but parsing the modules failed: {err}; so no Dense modules will be downloaded.");
-                    Ok(vec![])
-                }
-            }
-        }
-        // NOTE: if `modules.json` is not there, then no modules will be downloaded, which most
-        // likely means that the model is not a Sentence Transformer model
-        Err(_) => Ok(vec![]),
-    }
-}
-
-#[cfg(feature = "candle")]
-async fn download_dense_module(api: &ApiRepo, dense_path: &str) -> Result<PathBuf, ApiError> {
-    // Download `config.json` for the Dense module
-    let config_file = format!("{}/config.json", dense_path);
-    let config_path = match download_file(api, &config_file).await {
-        Ok(path) => path,
+    let Ok(modules_path) = download_file(api, "modules.json").await else {
+        return Ok(vec![]);
+    };
+    let paths = match parse_dense_paths_from_modules(&modules_path).await {
+        Ok(paths) => select_dense_paths(paths, dense_path.as_deref()),
         Err(err) => {
-            tracing::warn!("Failed to download `{config_file}` file: {err}");
-            return Err(err);
+            tracing::warn!("`modules.json` could be downloaded but parsing the modules failed: {err}; so no Dense modules will be downloaded.");
+            return Ok(vec![]);
         }
     };
+    for path in &paths {
+        download_dense_module(api, path).await?;
+    }
+    Ok(paths)
+}
+
+#[cfg(any(feature = "candle", feature = "ort"))]
+async fn download_dense_module(api: &ApiRepo, dense_path: &str) -> Result<(), ApiError> {
+    // Download `config.json` for the Dense module
+    let config_file = format!("{}/config.json", dense_path);
+    if let Err(err) = download_file(api, &config_file).await {
+        tracing::warn!("Failed to download `{config_file}` file: {err}");
+        return Err(err);
+    }
 
     // Try to download the `model.safetensors` first
     let safetensors_file = format!("{}/model.safetensors", dense_path);
@@ -974,7 +927,7 @@ async fn download_dense_module(api: &ApiRepo, dense_path: &str) -> Result<PathBu
         }
     }
 
-    Ok(config_path.parent().unwrap().to_path_buf())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -983,7 +936,57 @@ mod tests {
     use std::sync::mpsc as std_mpsc;
     use tokio::sync::mpsc::UnboundedSender;
 
-    #[cfg(feature = "candle")]
+    #[cfg(feature = "ort")]
+    #[tokio::test]
+    async fn unavailable_ort_dense_weights_stop_backend_selection() {
+        let model = tempfile::tempdir().unwrap();
+        let path = model.path();
+        std::fs::write(
+            path.join("model.onnx"),
+            include_bytes!("../ort/tests/fixtures/token-only.onnx"),
+        )
+        .unwrap();
+        std::fs::write(path.join("config.json"), r#"{"pad_token_id":0}"#).unwrap();
+        std::fs::write(
+            path.join("modules.json"),
+            r#"[{"idx":0,"name":"dense","path":"2_Dense","type":"sentence_transformers.models.Dense"}]"#,
+        )
+        .unwrap();
+        std::fs::create_dir(path.join("2_Dense")).unwrap();
+        std::fs::write(
+            path.join("2_Dense/config.json"),
+            r#"{"in_features":2,"out_features":3,"bias":false}"#,
+        )
+        .unwrap();
+
+        let assert_start_error = || async {
+            let result = init_backend(
+                path.to_path_buf(),
+                None,
+                DType::Float32,
+                ModelType::Embedding(Pool::Mean),
+                None,
+                String::new(),
+                None,
+                String::new(),
+                OtlpProtocol::default(),
+            )
+            .await;
+            let Err(error) = result else {
+                panic!("Expected backend startup to fail");
+            };
+            assert!(
+                matches!(&error, BackendError::WeightsNotFound(message) if message.contains("model.safetensors")),
+                "{error}"
+            );
+        };
+
+        assert_start_error().await;
+        std::fs::create_dir(path.join("2_Dense/model.safetensors")).unwrap();
+        assert_start_error().await;
+    }
+
+    #[cfg(any(feature = "candle", feature = "ort"))]
     #[test]
     fn sentence_transformers_module_names_are_compatible() {
         for (names, expected) in [
@@ -1028,7 +1031,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "candle")]
+    #[cfg(any(feature = "candle", feature = "ort"))]
     #[test]
     fn unsupported_sentence_transformers_modules_are_rejected() {
         let module = serde_json::json!({
