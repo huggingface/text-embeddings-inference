@@ -18,6 +18,9 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 rand = { workspace = true }
 
+[dev-dependencies]
+tempfile = "3"
+
 [features]
 clap = ["dep:clap", "text-embeddings-backend-core/clap"]
 python = ["dep:text-embeddings-backend-python"]

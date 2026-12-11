@@ -90,6 +90,113 @@ pub struct TokenizerConfig {
     padding_side: PaddingSide,
 }
 
+/// The activation functions in `2_Dense/config.json` are defined as PyTorch imports
+#[derive(Default, Deserialize)]
+enum DenseActivation {
+    #[serde(rename = "torch.nn.modules.activation.Tanh")]
+    Tanh,
+    #[default]
+    #[serde(rename = "torch.nn.modules.linear.Identity")]
+    Identity,
+}
+
+#[derive(Deserialize)]
+struct DenseConfig {
+    in_features: usize,
+    out_features: usize,
+    bias: bool,
+    activation_function: Option<DenseActivation>,
+}
+
+/// A Sentence Transformers `Dense` module: `activation(x @ weight.T + bias)`
+struct Dense {
+    weight: ndarray::Array2<f32>,
+    bias: Option<ndarray::Array1<f32>>,
+    activation: DenseActivation,
+}
+
+impl Dense {
+    fn load(model_path: &Path, dense_path: &str) -> Result<Self, BackendError> {
+        let dir = model_path.join(dense_path);
+        let read = |file: &str| {
+            let path = dir.join(file);
+            std::fs::read(&path).map_err(|e| {
+                BackendError::WeightsNotFound(format!("Failed to read `{}`: {e}", path.display()))
+            })
+        };
+        let config: DenseConfig = serde_json::from_slice(&read("config.json")?).map_err(|e| {
+            BackendError::Start(format!("Failed to parse `{dense_path}/config.json`: {e}"))
+        })?;
+        // NOTE: `pytorch_model.bin` is only supported by the `candle` backend
+        if !dir.join("model.safetensors").exists() && dir.join("pytorch_model.bin").exists() {
+            return Err(BackendError::Start(format!(
+                "`{dense_path}` has `pytorch_model.bin` but no `model.safetensors`, and the ORT backend only supports `model.safetensors`"
+            )));
+        }
+        let weights = read("model.safetensors")?;
+        let tensors = safetensors::SafeTensors::deserialize(&weights).map_err(|e| {
+            BackendError::Start(format!(
+                "Failed to parse `{dense_path}/model.safetensors`: {e}"
+            ))
+        })?;
+        let tensor = |name: &str, shape: &[usize]| {
+            let err = |msg: String| BackendError::Start(format!("`{dense_path}`: {msg}"));
+            let view = tensors.tensor(name).map_err(|e| err(e.to_string()))?;
+            if view.dtype() != safetensors::Dtype::F32 || view.shape() != shape {
+                return Err(err(format!(
+                    "`{name}` is {:?} with shape {:?}, expected F32 with shape {shape:?}",
+                    view.dtype(),
+                    view.shape()
+                )));
+            }
+            Ok(view
+                .data()
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect::<Vec<f32>>())
+        };
+
+        let (in_features, out_features) = (config.in_features, config.out_features);
+        let weight = ndarray::Array2::from_shape_vec(
+            (out_features, in_features),
+            tensor("linear.weight", &[out_features, in_features])?,
+        )
+        .s()?;
+        let bias = if config.bias {
+            Some(ndarray::Array1::from(tensor(
+                "linear.bias",
+                &[out_features],
+            )?))
+        } else {
+            None
+        };
+        tracing::info!("Loaded Dense module from path: {dense_path}");
+        Ok(Self {
+            weight,
+            bias,
+            activation: config.activation_function.unwrap_or_default(),
+        })
+    }
+
+    fn forward(&self, x: &ndarray::Array2<f32>) -> Result<ndarray::Array2<f32>, BackendError> {
+        if x.ncols() != self.weight.ncols() {
+            return Err(BackendError::Inference(format!(
+                "Dense module expects {} input features, got {}",
+                self.weight.ncols(),
+                x.ncols()
+            )));
+        }
+        let mut y = x.dot(&self.weight.t());
+        if let Some(bias) = &self.bias {
+            y += bias;
+        }
+        if matches!(self.activation, DenseActivation::Tanh) {
+            y.mapv_inplace(f32::tanh);
+        }
+        Ok(y)
+    }
+}
+
 struct ModelInputs {
     pub input_ids: ndarray::Array2<i64>,
     pub attention_mask: ndarray::Array2<i64>,
@@ -111,6 +218,8 @@ pub struct OrtBackend {
     past_key_values: Option<(usize, usize, usize)>,
 
     pool: Pool,
+    needs_dense_modules: bool,
+    dense_layers: Vec<Dense>,
 }
 
 impl OrtBackend {
@@ -125,6 +234,7 @@ impl OrtBackend {
             )));
         };
 
+        let is_embedding = matches!(model_type, ModelType::Embedding(_));
         let pool = match model_type {
             ModelType::Classifier => Pool::Cls,
             ModelType::Embedding(pool) => match pool {
@@ -204,6 +314,13 @@ impl OrtBackend {
             None
         };
 
+        // NOTE: a pooled output of the graph already includes the Dense modules
+        let pooled_by_graph = session.outputs.iter().any(|output| {
+            output.name == "sentence_embedding"
+                || (config.model_type.as_deref() == Some("bidirectional_pplx_qwen3")
+                    && output.name == "pooler_output_int8")
+        });
+
         Ok(Self {
             session: Mutex::new(session),
             config,
@@ -213,7 +330,26 @@ impl OrtBackend {
             position_ids,
             past_key_values,
             pool,
+            needs_dense_modules: is_embedding && !pooled_by_graph,
+            dense_layers: Vec::new(),
         })
+    }
+
+    /// Whether Sentence Transformers `Dense` modules apply to the embeddings pooled outside the graph
+    pub fn needs_dense_modules(&self) -> bool {
+        self.needs_dense_modules
+    }
+
+    pub fn load_dense_modules(
+        &mut self,
+        model_path: &Path,
+        dense_paths: &[String],
+    ) -> Result<(), BackendError> {
+        self.dense_layers = dense_paths
+            .iter()
+            .map(|dense_path| Dense::load(model_path, dense_path))
+            .collect::<Result<_, _>>()?;
+        Ok(())
     }
 }
 
@@ -655,6 +791,11 @@ impl Backend for OrtBackend {
                     }
                     Pool::Splade => unreachable!(),
                 };
+
+                let mut pooled_embeddings = pooled_embeddings.into_dimensionality().e()?;
+                for dense in &self.dense_layers {
+                    pooled_embeddings = dense.forward(&pooled_embeddings)?;
+                }
 
                 for (i, e) in batch
                     .pooled_indices
