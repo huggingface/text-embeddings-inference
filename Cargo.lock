@@ -4711,6 +4711,7 @@ dependencies = [
  "rand 0.9.5",
  "serde",
  "serde_json",
+ "tempfile",
  "text-embeddings-backend-candle",
  "text-embeddings-backend-core",
  "text-embeddings-backend-ort",
@@ -4765,15 +4766,19 @@ name = "text-embeddings-backend-ort"
 version = "1.10.1"
 dependencies = [
  "anyhow",
+ "half",
  "ndarray",
  "nohash-hasher",
  "num_cpus",
  "ort",
  "ort-sys",
+ "safetensors",
  "serde",
  "serde_json",
+ "tempfile",
  "text-embeddings-backend-core",
  "thiserror 1.0.69",
+ "tokio",
  "tracing",
 ]
 
