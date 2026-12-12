@@ -31,6 +31,10 @@ class EmbeddingService(embed_pb2_grpc.EmbeddingServiceServicer):
         )
 
         embeddings = self.model.embed(batch)
+        # HPU buckets may include padding rows beyond the requested sequences.
+        size = len(request.cu_seq_lengths) - 1
+        if len(embeddings) > size:
+            embeddings = embeddings[:size]
 
         return embed_pb2.EmbedResponse(embeddings=embeddings)
 
@@ -41,6 +45,9 @@ class EmbeddingService(embed_pb2_grpc.EmbeddingServiceServicer):
         )
 
         scores = self.model.predict(batch)
+        size = len(request.cu_seq_lengths) - 1
+        if len(scores) > size:
+            scores = scores[:size]
 
         return embed_pb2.PredictResponse(scores=scores)
 
