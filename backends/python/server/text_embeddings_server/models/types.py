@@ -105,6 +105,9 @@ class FlashBatch(Batch):
     def from_pb(
         cls, pb: embed_pb2.EmbedRequest, device: torch.device, max_input_length: int
     ) -> "FlashBatch":
+        if pb.max_length > max_input_length:
+            raise RuntimeError("input length exceeds model config's max_input_length")
+
         batch_input_ids = torch.tensor(pb.input_ids, dtype=torch.int32, device=device)
         batch_token_type_ids = torch.tensor(
             pb.token_type_ids, dtype=torch.int32, device=device
