@@ -87,6 +87,10 @@ def get_model(model_path: Path, dtype: Optional[str], pool: str):
 
     if config.model_type == "bert":
         config: BertConfig
+        # FlashBert only implements embedding, not the classifier's predict method.
+        if config.architectures and config.architectures[0].endswith("Classification"):
+            return create_model(ClassificationModel, model_path, device, datatype)
+
         if (
             (use_ipex() or device.type in ["cuda", "hpu"])
             and config.position_embedding_type == "absolute"
@@ -108,9 +112,7 @@ def get_model(model_path: Path, dtype: Optional[str], pool: str):
                 )
                 return create_model(DefaultModel, model_path, device, datatype, pool)
 
-        if config.architectures[0].endswith("Classification"):
-            return create_model(ClassificationModel, model_path, device, datatype)
-        elif config.architectures[0].endswith("ForMaskedLM") and pool == "splade":
+        if config.architectures[0].endswith("ForMaskedLM") and pool == "splade":
             return create_model(MaskedLanguageModel, model_path, device, datatype)
         else:
             return create_model(DefaultModel, model_path, device, datatype, pool)
