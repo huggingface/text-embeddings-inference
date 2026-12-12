@@ -56,6 +56,7 @@ pub async fn run(
     max_batch_requests: Option<usize>,
     max_client_batch_size: usize,
     auto_truncate: bool,
+    max_input_length: Option<usize>,
     default_prompt: Option<String>,
     default_prompt_name: Option<String>,
     dense_path: Option<String>,
@@ -215,27 +216,14 @@ pub async fn run(
         },
     };
 
-    let base_input_length = match st_config.and_then(|config| config.max_seq_length) {
-        Some(max_seq_length) => max_seq_length,
-        None => {
-            tracing::warn!("Could not find `max_seq_length` in a Sentence Transformers config");
-            max_position_embeddings - position_offset
-        }
-    };
-
-    let max_input_length = if base_input_length > max_batch_tokens {
-        if !auto_truncate {
-            anyhow::bail!(
-                "The maximum input length is `{base_input_length}` which exceeds `--max-batch-tokens={max_batch_tokens}`. Either increase `--max-batch-tokens` to at least `{base_input_length}`, or set `--auto-truncate true` so that regardless the maximum input length, those are truncated to `{max_batch_tokens}` tokens."
-            );
-        }
-        tracing::warn!(
-            "The maximum input length is `{base_input_length}` which exceeds `--max-batch-tokens={max_batch_tokens}`. Input sequences will be truncated to `{max_batch_tokens}` tokens, as `--auto-truncate` is either not provided (defaults to true) or provided as true. To avoid truncation, increase `--max-batch-tokens` to at least `{base_input_length}` and set `--auto-truncate false`."
-        );
-        max_batch_tokens
-    } else {
-        base_input_length
-    };
+    let max_input_length = resolve_max_input_length(
+        max_input_length,
+        st_config.and_then(|config| config.max_seq_length),
+        max_position_embeddings,
+        position_offset,
+        max_batch_tokens,
+        auto_truncate,
+    )?;
     tracing::info!("Maximum number of tokens per request: {max_input_length}");
 
     // fall-back to num_cpus - 1 to leave some CPU for the backend, and at most 64 workers.
@@ -420,6 +408,55 @@ pub async fn run(
         let _ = root_path;
         grpc::server::run(infer, info, addr, prom_builder, api_key).await
     }
+}
+
+/// Resolve the maximum input length in tokens.
+///
+/// `max_input_length` takes precedence over the Sentence Transformers configuration and the
+/// model configuration, so deployments can override metadata that understates the supported
+/// sequence length. The override is applied as given, without subtracting `position_offset`.
+/// The result is bounded by `max_batch_tokens`, since a single request must fit in one batch.
+fn resolve_max_input_length(
+    max_input_length: Option<usize>,
+    st_max_seq_length: Option<usize>,
+    max_position_embeddings: usize,
+    position_offset: usize,
+    max_batch_tokens: usize,
+    auto_truncate: bool,
+) -> Result<usize> {
+    let base_input_length = match max_input_length {
+        Some(0) => anyhow::bail!("`--max-input-length` must be at least 1 token"),
+        Some(max_input_length) => {
+            let effective_capacity = max_position_embeddings.saturating_sub(position_offset);
+            if max_input_length > effective_capacity {
+                tracing::warn!(
+                    "`--max-input-length` is set to `{max_input_length}` but the model supports at most `{effective_capacity}` tokens. Longer inputs may produce incorrect embeddings or fail."
+                );
+            }
+            max_input_length
+        }
+        None => match st_max_seq_length {
+            Some(max_seq_length) => max_seq_length,
+            None => {
+                tracing::warn!("Could not find `max_seq_length` in a Sentence Transformers config");
+                max_position_embeddings - position_offset
+            }
+        },
+    };
+
+    if base_input_length > max_batch_tokens {
+        if !auto_truncate {
+            anyhow::bail!(
+                "The maximum input length is `{base_input_length}` which exceeds `--max-batch-tokens={max_batch_tokens}`. Either increase `--max-batch-tokens` to at least `{base_input_length}`, or set `--auto-truncate true` so that regardless the maximum input length, those are truncated to `{max_batch_tokens}` tokens."
+            );
+        }
+        tracing::warn!(
+            "The maximum input length is `{base_input_length}` which exceeds `--max-batch-tokens={max_batch_tokens}`. Input sequences will be truncated to `{max_batch_tokens}` tokens, as `--auto-truncate` is either not provided (defaults to true) or provided as true. To avoid truncation, increase `--max-batch-tokens` to at least `{base_input_length}` and set `--auto-truncate false`."
+        );
+        return Ok(max_batch_tokens);
+    }
+
+    Ok(base_input_length)
 }
 
 fn get_backend_model_type(
@@ -818,5 +855,59 @@ mod metadata_tests {
             let config: STConfig = serde_json::from_value(value).unwrap();
             assert_eq!(config.max_seq_length, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod max_input_length_tests {
+    use super::*;
+
+    #[test]
+    fn max_input_length_override_wins_over_the_sentence_transformers_config() {
+        let length =
+            resolve_max_input_length(Some(1024), Some(512), 131072, 0, 16384, true).unwrap();
+        assert_eq!(length, 1024);
+    }
+
+    #[test]
+    fn max_input_length_falls_back_to_the_sentence_transformers_config() {
+        let length = resolve_max_input_length(None, Some(512), 131072, 0, 16384, true).unwrap();
+        assert_eq!(length, 512);
+    }
+
+    #[test]
+    fn max_input_length_falls_back_to_the_model_config() {
+        let length = resolve_max_input_length(None, None, 512, 1, 16384, true).unwrap();
+        assert_eq!(length, 511);
+    }
+
+    #[test]
+    fn max_input_length_is_capped_by_max_batch_tokens_when_truncating() {
+        let length = resolve_max_input_length(Some(8192), None, 131072, 0, 4096, true).unwrap();
+        assert_eq!(length, 4096);
+    }
+
+    #[test]
+    fn max_input_length_above_max_batch_tokens_is_rejected_without_truncation() {
+        let err = resolve_max_input_length(Some(8192), None, 131072, 0, 4096, false).unwrap_err();
+        assert!(err.to_string().contains("--max-batch-tokens"));
+    }
+
+    #[test]
+    fn max_input_length_zero_is_rejected() {
+        let err = resolve_max_input_length(Some(0), None, 131072, 0, 16384, true).unwrap_err();
+        assert!(err.to_string().contains("--max-input-length"));
+    }
+
+    #[test]
+    fn max_input_length_equal_to_max_batch_tokens_is_not_clamped() {
+        let length = resolve_max_input_length(Some(4096), None, 131072, 0, 4096, true).unwrap();
+        assert_eq!(length, 4096);
+    }
+
+    #[test]
+    fn max_input_length_is_applied_as_given_with_a_position_offset() {
+        let length = resolve_max_input_length(Some(514), None, 514, 2, 16384, true).unwrap();
+        assert_eq!(length, 514);
     }
 }

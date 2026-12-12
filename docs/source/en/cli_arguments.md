@@ -97,6 +97,13 @@ Options:
           [env: MAX_CLIENT_BATCH_SIZE=]
           [default: 32]
 
+      --max-input-length <MAX_INPUT_LENGTH>
+          Override the maximum input length, in tokens, derived from the model configuration.
+
+          Use when the model metadata understates the supported sequence length. The value is still bounded by `--max-batch-tokens`: longer inputs are truncated to it when `--auto-truncate` is enabled, and the server refuses to start otherwise.
+
+          [env: MAX_INPUT_LENGTH=]
+
       --auto-truncate
           Control automatic truncation of inputs that exceed the model's maximum supported size. Defaults to `true` (truncation enabled). Set to `false` to disable truncation; when disabled and the model's maximum input length exceeds `--max-batch-tokens`, the server will refuse to start with an error instead of silently truncating sequences.
 
