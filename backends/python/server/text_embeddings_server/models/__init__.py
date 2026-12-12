@@ -12,8 +12,6 @@ from text_embeddings_server.models.masked_model import MaskedLanguageModel
 from text_embeddings_server.models.default_model import DefaultModel
 from text_embeddings_server.models.classification_model import ClassificationModel
 from text_embeddings_server.models.jinaBert_model import FlashJinaBert
-from text_embeddings_server.models.flash_mistral import FlashMistral
-from text_embeddings_server.models.flash_qwen3 import FlashQwen3
 from text_embeddings_server.utils.device import get_device, is_rocm, use_ipex
 
 __all__ = ["Model"]
@@ -116,12 +114,16 @@ def get_model(model_path: Path, dtype: Optional[str], pool: str):
             return create_model(DefaultModel, model_path, device, datatype, pool)
 
     if config.model_type == "mistral" and (device.type == "hpu" or is_rocm()):
+        from text_embeddings_server.models.flash_mistral import FlashMistral
+
         try:
             return create_model(FlashMistral, model_path, device, datatype, pool)
         except FileNotFoundError:
             return create_model(DefaultModel, model_path, device, datatype, pool)
 
     if config.model_type == "qwen3" and (device.type == "hpu" or is_rocm()):
+        from text_embeddings_server.models.flash_qwen3 import FlashQwen3
+
         try:
             return create_model(FlashQwen3, model_path, device, datatype, pool)
         except FileNotFoundError:
