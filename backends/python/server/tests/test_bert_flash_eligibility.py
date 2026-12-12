@@ -23,6 +23,18 @@ import torch
     ],
 )
 def test_bert_model_selection(ipex, device_type, position, dtype, flash, expected):
+    assert select_model(ipex, device_type, position, dtype, flash, "BertModel") == expected
+
+
+@pytest.mark.parametrize("ipex,device_type", [(True, "cpu"), (False, "cuda"), (False, "hpu")])
+def test_bert_classifier_keeps_prediction_head(ipex, device_type):
+    selected = select_model(
+        ipex, device_type, "absolute", "bfloat16", True, "BertForSequenceClassification"
+    )
+    assert selected == "classifier"
+
+
+def select_model(ipex, device_type, position, dtype, flash, architecture):
     # Execute the real factory with model loading stubbed, without importing GPU kernels.
     source = Path(__file__).parents[1] / "text_embeddings_server/models/__init__.py"
     factory = next(
@@ -30,7 +42,7 @@ def test_bert_model_selection(ipex, device_type, position, dtype, flash, expecte
         if isinstance(node, ast.FunctionDef) and node.name == "get_model"
     )
     config = SimpleNamespace(
-        model_type="bert", position_embedding_type=position, architectures=["BertModel"]
+        model_type="bert", position_embedding_type=position, architectures=[architecture]
     )
     namespace = {
         "Path": Path, "Optional": Optional, "torch": torch,
@@ -38,8 +50,9 @@ def test_bert_model_selection(ipex, device_type, position, dtype, flash, expecte
         "get_device": lambda: SimpleNamespace(type=device_type),
         "use_ipex": lambda: ipex, "FLASH_ATTENTION": flash, "TRUST_REMOTE_CODE": False,
         "logger": SimpleNamespace(info=lambda *args: None),
+        "ClassificationModel": "classifier",
         "FlashBert": "flash", "DefaultModel": "default",
         "create_model": lambda model, *args: model,
     }
     exec(compile(ast.Module(body=[factory], type_ignores=[]), str(source), "exec"), namespace)
-    assert namespace["get_model"](Path("unused"), dtype, "cls") == expected
+    return namespace["get_model"](Path("unused"), dtype, "cls")
