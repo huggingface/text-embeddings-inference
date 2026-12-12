@@ -35,6 +35,6 @@ class SpladePooling(_Pooling):
     def forward(self, model_output, attention_mask) -> Tensor:
         # Implement Splade pooling
         hidden_states = torch.relu(model_output[0])
-        hidden_states = (1 + hidden_states).log()
+        hidden_states = hidden_states.log1p()
         hidden_states = torch.mul(hidden_states, attention_mask.unsqueeze(-1))
         return hidden_states.max(dim=1).values
