@@ -100,6 +100,7 @@ impl Backend {
         otlp_endpoint: Option<String>,
         otlp_service_name: String,
         otlp_protocol: OtlpProtocol,
+        max_input_length: usize,
     ) -> Result<Self, BackendError> {
         let (backend_sender, backend_receiver) = mpsc::channel(8);
 
@@ -113,6 +114,7 @@ impl Backend {
             otlp_endpoint,
             otlp_service_name,
             otlp_protocol,
+            max_input_length,
         )
         .await?;
         let padded_model = backend.is_padded();
@@ -457,6 +459,7 @@ async fn init_backend(
     otlp_endpoint: Option<String>,
     otlp_service_name: String,
     otlp_protocol: OtlpProtocol,
+    max_input_length: usize,
 ) -> Result<Box<dyn CoreBackend + Send>, BackendError> {
     let mut backend_start_failed = false;
     let api_repo = api_repo.map(Arc::new);
@@ -591,6 +594,7 @@ async fn init_backend(
                     otlp_endpoint,
                     otlp_service_name,
                     otlp_protocol,
+                    max_input_length,
                 )
             })
             .join()

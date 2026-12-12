@@ -50,6 +50,7 @@ def serve(
     dtype: Optional[str],
     uds_path: Path,
     pool: str,
+    max_input_length: Optional[int] = None,
 ):
     async def serve_inner(
         model_path: Path,
@@ -59,6 +60,8 @@ def serve(
 
         try:
             model = get_model(model_path, dtype, pool)
+            if max_input_length is not None:
+                model.max_input_length = max_input_length
         except Exception:
             logger.exception("Error when initializing model")
             raise

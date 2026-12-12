@@ -208,13 +208,9 @@ pub async fn run(
         }
     }
 
-    let max_position_embeddings = match config.max_position_embeddings {
-        Some(max_position_embeddings) => max_position_embeddings,
-        None => match config.max_trained_positions {
-            Some(max_trained_positions) => max_trained_positions,
-            None => anyhow::bail!("At least any of `max_position_embeddings` or `max_trained_positions` (only applies for NomicBERT), in that order of priority, should be defined in `config.json`."),
-        },
-    };
+    let max_position_embeddings = config
+        .max_position_embeddings
+        .or(config.max_trained_positions);
 
     let max_input_length = resolve_max_input_length(
         max_input_length,
@@ -285,6 +281,7 @@ pub async fn run(
         otlp_endpoint.clone(),
         otlp_service_name.clone(),
         otlp_protocol,
+        max_input_length,
     )
     .await
     .context("Could not create backend")?;
@@ -414,35 +411,58 @@ pub async fn run(
 ///
 /// `max_input_length` takes precedence over the Sentence Transformers configuration and the
 /// model configuration, so deployments can override metadata that understates the supported
-/// sequence length. The override is applied as given, without subtracting `position_offset`.
-/// The result is bounded by `max_batch_tokens`, since a single request must fit in one batch.
+/// sequence length. The override is a token count and is applied as given, without subtracting
+/// `position_offset`. The result is bounded by `max_batch_tokens`, since a single request must
+/// fit in one batch.
 fn resolve_max_input_length(
     max_input_length: Option<usize>,
     st_max_seq_length: Option<usize>,
-    max_position_embeddings: usize,
+    max_position_embeddings: Option<usize>,
     position_offset: usize,
     max_batch_tokens: usize,
     auto_truncate: bool,
 ) -> Result<usize> {
-    let base_input_length = match max_input_length {
+    if max_batch_tokens == 0 {
+        anyhow::bail!("`--max-batch-tokens` must be at least 1 token");
+    }
+
+    let (base_input_length, source) = match max_input_length {
         Some(0) => anyhow::bail!("`--max-input-length` must be at least 1 token"),
         Some(max_input_length) => {
-            let effective_capacity = max_position_embeddings.saturating_sub(position_offset);
-            if max_input_length > effective_capacity {
-                tracing::warn!(
-                    "`--max-input-length` is set to `{max_input_length}` but the model supports at most `{effective_capacity}` tokens. Longer inputs may produce incorrect embeddings or fail."
-                );
+            if let Some(effective_capacity) =
+                max_position_embeddings.map(|capacity| capacity.saturating_sub(position_offset))
+            {
+                if max_input_length > effective_capacity {
+                    tracing::warn!(
+                        "`--max-input-length` is set to `{max_input_length}`, which exceeds the maximum length derived from `max_position_embeddings` (`{effective_capacity}` tokens). Longer inputs may produce incorrect embeddings or fail."
+                    );
+                }
             }
-            max_input_length
+            (max_input_length, "the `--max-input-length` option")
         }
         None => match st_max_seq_length {
-            Some(max_seq_length) => max_seq_length,
+            Some(max_seq_length) => (max_seq_length, "the Sentence Transformers config"),
             None => {
                 tracing::warn!("Could not find `max_seq_length` in a Sentence Transformers config");
-                max_position_embeddings - position_offset
+                let capacity = max_position_embeddings.context(
+                    "None of `max_position_embeddings` or `max_trained_positions` is defined in `config.json`, and neither `max_seq_length` nor `--max-input-length` was provided",
+                )?;
+                let length = capacity.checked_sub(position_offset).with_context(|| {
+                    format!(
+                        "`max_position_embeddings` ({capacity}) must be greater than the position offset ({position_offset})"
+                    )
+                })?;
+                (length, "the model configuration")
             }
         },
     };
+
+    if base_input_length == 0 {
+        anyhow::bail!(
+            "The maximum input length from {source} is 0 tokens. It must be at least 1 token."
+        );
+    }
+    tracing::info!("Using maximum input length of {base_input_length} tokens from {source}");
 
     if base_input_length > max_batch_tokens {
         if !auto_truncate {
@@ -865,49 +885,88 @@ mod max_input_length_tests {
     #[test]
     fn max_input_length_override_wins_over_the_sentence_transformers_config() {
         let length =
-            resolve_max_input_length(Some(1024), Some(512), 131072, 0, 16384, true).unwrap();
+            resolve_max_input_length(Some(1024), Some(512), Some(131072), 0, 16384, true).unwrap();
         assert_eq!(length, 1024);
     }
 
     #[test]
     fn max_input_length_falls_back_to_the_sentence_transformers_config() {
-        let length = resolve_max_input_length(None, Some(512), 131072, 0, 16384, true).unwrap();
+        let length =
+            resolve_max_input_length(None, Some(512), Some(131072), 0, 16384, true).unwrap();
         assert_eq!(length, 512);
     }
 
     #[test]
     fn max_input_length_falls_back_to_the_model_config() {
-        let length = resolve_max_input_length(None, None, 512, 1, 16384, true).unwrap();
+        let length = resolve_max_input_length(None, None, Some(512), 1, 16384, true).unwrap();
         assert_eq!(length, 511);
     }
 
     #[test]
     fn max_input_length_is_capped_by_max_batch_tokens_when_truncating() {
-        let length = resolve_max_input_length(Some(8192), None, 131072, 0, 4096, true).unwrap();
+        let length =
+            resolve_max_input_length(Some(8192), None, Some(131072), 0, 4096, true).unwrap();
         assert_eq!(length, 4096);
     }
 
     #[test]
     fn max_input_length_above_max_batch_tokens_is_rejected_without_truncation() {
-        let err = resolve_max_input_length(Some(8192), None, 131072, 0, 4096, false).unwrap_err();
+        let err =
+            resolve_max_input_length(Some(8192), None, Some(131072), 0, 4096, false).unwrap_err();
         assert!(err.to_string().contains("--max-batch-tokens"));
     }
 
     #[test]
     fn max_input_length_zero_is_rejected() {
-        let err = resolve_max_input_length(Some(0), None, 131072, 0, 16384, true).unwrap_err();
+        let err =
+            resolve_max_input_length(Some(0), None, Some(131072), 0, 16384, true).unwrap_err();
         assert!(err.to_string().contains("--max-input-length"));
     }
 
     #[test]
     fn max_input_length_equal_to_max_batch_tokens_is_not_clamped() {
-        let length = resolve_max_input_length(Some(4096), None, 131072, 0, 4096, true).unwrap();
+        let length =
+            resolve_max_input_length(Some(4096), None, Some(131072), 0, 4096, true).unwrap();
         assert_eq!(length, 4096);
     }
 
     #[test]
     fn max_input_length_is_applied_as_given_with_a_position_offset() {
-        let length = resolve_max_input_length(Some(514), None, 514, 2, 16384, true).unwrap();
-        assert_eq!(length, 514);
+        let length = resolve_max_input_length(Some(512), None, Some(514), 2, 16384, true).unwrap();
+        assert_eq!(length, 512);
+    }
+
+    #[test]
+    fn zero_max_seq_length_from_the_sentence_transformers_config_is_rejected() {
+        let err =
+            resolve_max_input_length(None, Some(0), Some(131072), 0, 16384, true).unwrap_err();
+        assert!(err.to_string().contains("0 tokens"));
+    }
+
+    #[test]
+    fn fallback_rejects_capacity_at_or_below_the_position_offset() {
+        let err = resolve_max_input_length(None, None, Some(1), 2, 16384, true).unwrap_err();
+        assert!(err.to_string().contains("position offset"));
+
+        let err = resolve_max_input_length(None, None, Some(2), 2, 16384, true).unwrap_err();
+        assert!(err.to_string().contains("0 tokens"));
+    }
+
+    #[test]
+    fn max_input_length_override_works_without_max_position_embeddings() {
+        let length = resolve_max_input_length(Some(512), None, None, 0, 16384, true).unwrap();
+        assert_eq!(length, 512);
+    }
+
+    #[test]
+    fn missing_max_input_length_sources_are_rejected() {
+        let err = resolve_max_input_length(None, None, None, 0, 16384, true).unwrap_err();
+        assert!(err.to_string().contains("max_position_embeddings"));
+    }
+
+    #[test]
+    fn zero_max_batch_tokens_is_rejected() {
+        let err = resolve_max_input_length(None, Some(512), Some(512), 0, 0, true).unwrap_err();
+        assert!(err.to_string().contains("--max-batch-tokens"));
     }
 }
