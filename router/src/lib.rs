@@ -434,7 +434,7 @@ fn resolve_max_input_length(
             {
                 if max_input_length > effective_capacity {
                     tracing::warn!(
-                        "`--max-input-length` is set to `{max_input_length}`, which exceeds the maximum length derived from `max_position_embeddings` (`{effective_capacity}` tokens). Longer inputs may produce incorrect embeddings or fail."
+                        "`--max-input-length` is set to `{max_input_length}`, which exceeds the maximum length derived from the model configuration (`{effective_capacity}` tokens). Longer inputs may produce incorrect embeddings or fail."
                     );
                 }
             }
@@ -449,7 +449,7 @@ fn resolve_max_input_length(
                 )?;
                 let length = capacity.checked_sub(position_offset).with_context(|| {
                     format!(
-                        "`max_position_embeddings` ({capacity}) must be greater than the position offset ({position_offset})"
+                        "The maximum length from the model configuration ({capacity}) must be greater than the position offset ({position_offset})"
                     )
                 })?;
                 (length, "the model configuration")
@@ -460,6 +460,11 @@ fn resolve_max_input_length(
     if base_input_length == 0 {
         anyhow::bail!(
             "The maximum input length from {source} is 0 tokens. It must be at least 1 token."
+        );
+    }
+    if max_position_embeddings.is_none() {
+        tracing::warn!(
+            "The model configuration does not define `max_position_embeddings` or `max_trained_positions`. Backends that require one of these fields may fail to start."
         );
     }
     tracing::info!("Using maximum input length of {base_input_length} tokens from {source}");
@@ -926,7 +931,7 @@ mod max_input_length_tests {
     #[test]
     fn max_input_length_equal_to_max_batch_tokens_is_not_clamped() {
         let length =
-            resolve_max_input_length(Some(4096), None, Some(131072), 0, 4096, true).unwrap();
+            resolve_max_input_length(Some(4096), None, Some(131072), 0, 4096, false).unwrap();
         assert_eq!(length, 4096);
     }
 

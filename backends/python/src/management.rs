@@ -16,6 +16,7 @@ pub(crate) struct BackendProcess {
 }
 
 impl BackendProcess {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         model_path: String,
         dtype: String,
@@ -120,7 +121,7 @@ impl BackendProcess {
                     err = err + "\n" + &line;
                 }
 
-                tracing::debug!("Python Backend complete standard error output:\n{err}");
+                tracing::error!("Python Backend complete standard error output:\n{err}");
 
                 if let Some(signal) = exit_status.signal() {
                     return Err(BackendError::Start(format!(
