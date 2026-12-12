@@ -59,9 +59,9 @@ def serve(
         unix_socket = f"unix://{uds_path}"
 
         try:
-            model = get_model(model_path, dtype, pool)
-            if max_input_length is not None:
-                model.max_input_length = max_input_length
+            model = get_model(
+                model_path, dtype, pool, max_input_length=max_input_length
+            )
         except Exception:
             logger.exception("Error when initializing model")
             raise

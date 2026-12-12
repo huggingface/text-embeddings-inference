@@ -48,7 +48,7 @@ def wrap_model_if_hpu(model_handle, device):
     return model_handle
 
 
-def create_model(model_class, model_path, device, datatype, pool="cls"):
+def create_model(model_class, model_path, device, datatype, pool="cls", max_input_length=None):
     """Create a model instance and wrap it if needed."""
     model_handle = model_class(
         model_path,
@@ -56,11 +56,12 @@ def create_model(model_class, model_path, device, datatype, pool="cls"):
         datatype,
         pool,
         trust_remote=TRUST_REMOTE_CODE,
+        max_input_length=max_input_length,
     )
     return wrap_model_if_hpu(model_handle, device)
 
 
-def get_model(model_path: Path, dtype: Optional[str], pool: str):
+def get_model(model_path: Path, dtype: Optional[str], pool: str, max_input_length=None):
     if dtype == "float32":
         datatype = torch.float32
     elif dtype == "float16":
@@ -83,7 +84,7 @@ def get_model(model_path: Path, dtype: Optional[str], pool: str):
         == "jinaai/jina-bert-v2-qk-post-norm--modeling_bert.JinaBertModel"
     ):
         # Add specific offline modeling for model "jinaai/jina-embeddings-v2-base-code" which uses "autoMap" to reference code in other repository
-        return create_model(FlashJinaBert, model_path, device, datatype)
+        return create_model(FlashJinaBert, model_path, device, datatype, max_input_length=max_input_length)
 
     if config.model_type == "bert":
         config: BertConfig
@@ -96,41 +97,46 @@ def get_model(model_path: Path, dtype: Optional[str], pool: str):
             if pool != "cls":
                 if config.architectures[0].endswith("ForMaskedLM") and pool == "splade":
                     return create_model(
-                        MaskedLanguageModel, model_path, device, datatype, pool
+                        MaskedLanguageModel,
+                        model_path,
+                        device,
+                        datatype,
+                        pool,
+                        max_input_length=max_input_length,
                     )
-                return create_model(DefaultModel, model_path, device, datatype, pool)
+                return create_model(DefaultModel, model_path, device, datatype, pool, max_input_length=max_input_length)
 
             try:
-                return create_model(FlashBert, model_path, device, datatype)
+                return create_model(FlashBert, model_path, device, datatype, max_input_length=max_input_length)
             except FileNotFoundError:
                 logger.info(
                     "Do not have safetensors file for this model, use default transformers model path instead"
                 )
-                return create_model(DefaultModel, model_path, device, datatype, pool)
+                return create_model(DefaultModel, model_path, device, datatype, pool, max_input_length=max_input_length)
 
         if config.architectures[0].endswith("Classification"):
-            return create_model(ClassificationModel, model_path, device, datatype)
+            return create_model(ClassificationModel, model_path, device, datatype, max_input_length=max_input_length)
         elif config.architectures[0].endswith("ForMaskedLM") and pool == "splade":
-            return create_model(MaskedLanguageModel, model_path, device, datatype)
+            return create_model(MaskedLanguageModel, model_path, device, datatype, max_input_length=max_input_length)
         else:
-            return create_model(DefaultModel, model_path, device, datatype, pool)
+            return create_model(DefaultModel, model_path, device, datatype, pool, max_input_length=max_input_length)
 
     if config.model_type == "mistral" and (device.type == "hpu" or is_rocm()):
         try:
-            return create_model(FlashMistral, model_path, device, datatype, pool)
+            return create_model(FlashMistral, model_path, device, datatype, pool, max_input_length=max_input_length)
         except FileNotFoundError:
-            return create_model(DefaultModel, model_path, device, datatype, pool)
+            return create_model(DefaultModel, model_path, device, datatype, pool, max_input_length=max_input_length)
 
     if config.model_type == "qwen3" and (device.type == "hpu" or is_rocm()):
         try:
-            return create_model(FlashQwen3, model_path, device, datatype, pool)
+            return create_model(FlashQwen3, model_path, device, datatype, pool, max_input_length=max_input_length)
         except FileNotFoundError:
-            return create_model(DefaultModel, model_path, device, datatype, pool)
+            return create_model(DefaultModel, model_path, device, datatype, pool, max_input_length=max_input_length)
 
     # Default case
     if config.architectures[0].endswith("Classification"):
-        return create_model(ClassificationModel, model_path, device, datatype)
+        return create_model(ClassificationModel, model_path, device, datatype, max_input_length=max_input_length)
     elif config.architectures[0].endswith("ForMaskedLM") and pool == "splade":
-        return create_model(MaskedLanguageModel, model_path, device, datatype)
+        return create_model(MaskedLanguageModel, model_path, device, datatype, max_input_length=max_input_length)
     else:
-        return create_model(DefaultModel, model_path, device, datatype, pool)
+        return create_model(DefaultModel, model_path, device, datatype, pool, max_input_length=max_input_length)
