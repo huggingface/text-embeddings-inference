@@ -26,7 +26,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::time::{Duration, Instant};
-use text_embeddings_backend::{DType, Pool};
+use text_embeddings_backend::{DType, OtlpProtocol, Pool};
 use text_embeddings_core::download::{download_artifacts, ST_CONFIG_NAMES};
 use text_embeddings_core::infer::Infer;
 use text_embeddings_core::queue::Queue;
@@ -62,13 +62,15 @@ pub async fn run(
     hf_token: Option<String>,
     hostname: Option<String>,
     port: u16,
+    root_path: Option<String>,
     uds_path: Option<String>,
     huggingface_hub_cache: Option<String>,
     payload_limit: usize,
     api_key: Option<String>,
     otlp_endpoint: Option<String>,
     otlp_service_name: String,
-    prometheus_port: u16,
+    otlp_protocol: OtlpProtocol,
+    prometheus_port: Option<u16>,
     cors_allow_origin: Option<Vec<String>>,
 ) -> Result<()> {
     let model_id_path = Path::new(&model_id);
@@ -115,6 +117,9 @@ pub async fn run(
     let config = fs::read_to_string(config_path).context("`config.json` not found")?;
     let config: ModelConfig =
         serde_json::from_str(&config).context("Failed to parse `config.json`")?;
+
+    // Classification scores are independent sigmoids rather than a softmax for multi-label models
+    let multi_label = config.problem_type.as_deref() == Some("multi_label_classification");
 
     // Set model type from config
     let backend_model_type = get_backend_model_type(&config, &model_root, pooling)?;
@@ -210,10 +215,10 @@ pub async fn run(
         },
     };
 
-    let base_input_length = match st_config {
-        Some(config) => config.max_seq_length,
+    let base_input_length = match st_config.and_then(|config| config.max_seq_length) {
+        Some(max_seq_length) => max_seq_length,
         None => {
-            tracing::warn!("Could not find a Sentence Transformers config");
+            tracing::warn!("Could not find `max_seq_length` in a Sentence Transformers config");
             max_position_embeddings - position_offset
         }
     };
@@ -291,6 +296,7 @@ pub async fn run(
         uds_path.unwrap_or("/tmp/text-embeddings-inference-server".to_string()),
         otlp_endpoint.clone(),
         otlp_service_name.clone(),
+        otlp_protocol,
     )
     .await
     .context("Could not create backend")?;
@@ -327,7 +333,13 @@ pub async fn run(
     );
 
     // Create infer task
-    let infer = Infer::new(tokenization, queue, max_concurrent_requests, backend);
+    let infer = Infer::new(
+        tokenization,
+        queue,
+        max_concurrent_requests,
+        backend,
+        multi_label,
+    );
 
     // Endpoint info
     let info = Info {
@@ -369,7 +381,11 @@ pub async fn run(
         }
     };
 
-    let prom_builder = prometheus::prometheus_builer(addr, prometheus_port, info.max_input_length)?;
+    let prom_builder = prometheus::prometheus_builer(
+        addr,
+        prometheus_port.unwrap_or(9000),
+        info.max_input_length,
+    )?;
 
     #[cfg(all(feature = "grpc", feature = "http"))]
     compile_error!("Features `http` and `grpc` cannot be enabled at the same time.");
@@ -387,18 +403,21 @@ pub async fn run(
             info,
             addr,
             prom_builder,
+            prometheus_port,
             payload_limit,
             api_key,
             cors_allow_origin,
+            root_path,
         )
         .await
     }
 
     #[cfg(feature = "grpc")]
     {
-        // cors_allow_origin and payload_limit are not used for gRPC servers
+        // cors_allow_origin, payload_limit and root_path are not used for gRPC servers
         let _ = cors_allow_origin;
         let _ = payload_limit;
+        let _ = root_path;
         grpc::server::run(infer, info, addr, prom_builder, api_key).await
     }
 }
@@ -411,10 +430,10 @@ fn get_backend_model_type(
     for arch in &config.architectures {
         // Edge case affecting `Alibaba-NLP/gte-multilingual-base` and possibly other fine-tunes of
         // the same base model. More context at https://huggingface.co/Alibaba-NLP/gte-multilingual-base/discussions/7
-        if arch == "NewForTokenClassification"
+        if (arch == "NewForTokenClassification" || arch == "GteForTokenClassification")
             && (config.id2label.is_none() | config.label2id.is_none())
         {
-            tracing::warn!("Provided `--model-id` is likely an AlibabaNLP GTE model, but the `config.json` contains the architecture `NewForTokenClassification` but it doesn't contain the `id2label` and `label2id` mapping, so `NewForTokenClassification` architecture will be ignored.");
+            tracing::warn!("Provided `--model-id` is likely an AlibabaNLP GTE model, but the `config.json` contains the architecture `{arch}` but it doesn't contain the `id2label` and `label2id` mapping, so `{arch}` architecture will be ignored.");
             continue;
         }
 
@@ -496,15 +515,20 @@ pub struct ModelConfig {
     pub pad_token_id: Option<usize>,
     pub id2label: Option<HashMap<String, String>>,
     pub label2id: Option<HashMap<String, usize>>,
+    pub problem_type: Option<String>,
     pub auto_map: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct PoolConfig {
+    #[serde(default)]
     pooling_mode_cls_token: bool,
+    #[serde(default)]
     pooling_mode_mean_tokens: bool,
     #[serde(default)]
     pooling_mode_lasttoken: bool,
+    #[serde(default)]
+    pooling_mode: Option<String>,
 }
 
 impl TryFrom<PoolConfig> for Pool {
@@ -520,13 +544,19 @@ impl TryFrom<PoolConfig> for Pool {
         if config.pooling_mode_lasttoken {
             return Ok(Pool::LastToken);
         }
+        match config.pooling_mode.as_deref() {
+            Some("cls") => return Ok(Pool::Cls),
+            Some("mean") => return Ok(Pool::Mean),
+            Some("lasttoken") => return Ok(Pool::LastToken),
+            _ => {}
+        }
         Err(anyhow!("Pooling config {config:?} is not supported"))
     }
 }
 
 #[derive(Debug, Deserialize)]
 pub struct STConfig {
-    pub max_seq_length: usize,
+    pub max_seq_length: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -742,5 +772,68 @@ impl From<ResponseMetadata> for HeaderMap {
                 .unwrap(),
         );
         headers
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_pooling_modes_are_preserved() {
+        for (field, expected) in [
+            ("pooling_mode_cls_token", Pool::Cls),
+            ("pooling_mode_mean_tokens", Pool::Mean),
+            ("pooling_mode_lasttoken", Pool::LastToken),
+        ] {
+            let mut value =
+                json!({"pooling_mode_cls_token": false, "pooling_mode_mean_tokens": false});
+            value[field] = json!(true);
+            let config: PoolConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(Pool::try_from(config).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn current_pooling_modes_are_supported() {
+        for (mode, expected) in [
+            ("cls", Pool::Cls),
+            ("mean", Pool::Mean),
+            ("lasttoken", Pool::LastToken),
+        ] {
+            let config: PoolConfig = serde_json::from_value(json!({"pooling_mode": mode})).unwrap();
+            assert_eq!(Pool::try_from(config).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn unsupported_or_missing_pooling_modes_are_rejected() {
+        for value in [
+            json!({}),
+            json!({"pooling_mode": "max"}),
+            json!({"pooling_mode": "unknown"}),
+        ] {
+            let config: PoolConfig = serde_json::from_value(value).unwrap();
+            assert!(Pool::try_from(config).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_pooling_flags_keep_their_precedence() {
+        let config: PoolConfig = serde_json::from_value(json!({
+            "pooling_mode_cls_token": true, "pooling_mode_mean_tokens": true, "pooling_mode": "lasttoken"
+        })).unwrap();
+        assert_eq!(Pool::try_from(config).unwrap(), Pool::Cls);
+    }
+
+    #[test]
+    fn sentence_transformers_length_can_be_omitted() {
+        let legacy: STConfig = serde_json::from_value(json!({"max_seq_length": 256})).unwrap();
+        assert_eq!(legacy.max_seq_length, Some(256));
+        for value in [json!({}), json!({"max_seq_length": null})] {
+            let config: STConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(config.max_seq_length, None);
+        }
     }
 }

@@ -1,4 +1,4 @@
-use crate::queue::{Entry, Metadata, NextBatch, Queue};
+use crate::queue::{record_batch_dispatched, Entry, Metadata, NextBatch, Queue};
 use crate::tokenization::{EncodingInput, RawEncoding, Tokenization};
 use crate::TextEmbeddingsError;
 use std::sync::Arc;
@@ -18,6 +18,9 @@ pub struct Infer {
     /// Inference limit
     limit_concurrent_requests: Arc<Semaphore>,
     backend: Backend,
+    /// Apply a sigmoid to each class score instead of a softmax over all of them
+    /// (`problem_type: multi_label_classification`)
+    multi_label: bool,
 }
 
 impl Infer {
@@ -27,6 +30,7 @@ impl Infer {
         queue: Queue,
         max_concurrent_requests: usize,
         backend: Backend,
+        multi_label: bool,
     ) -> Self {
         let notify_batching_task = Arc::new(Notify::new());
 
@@ -52,6 +56,7 @@ impl Infer {
             notify_batching_task,
             limit_concurrent_requests: semaphore,
             backend,
+            multi_label,
         }
     }
 
@@ -148,7 +153,10 @@ impl Infer {
             .await?;
 
         let InferResult::AllEmbedding(response) = results else {
-            panic!("unexpected enum variant")
+            let message = "The backend did not return token embeddings".to_string();
+            metrics::counter!("te_request_failure", "err" => "inference").increment(1);
+            tracing::error!("{message}");
+            return Err(BackendError::Inference(message).into());
         };
 
         let total_time = start_time.elapsed();
@@ -288,20 +296,7 @@ impl Infer {
         }
 
         if normalize {
-            // Normalize embedding
-            let scale = (1.0
-                / response
-                    .results
-                    .iter()
-                    .map(|v| {
-                        let v = *v as f64;
-                        v * v
-                    })
-                    .sum::<f64>()
-                    .sqrt()) as f32;
-            for v in response.results.iter_mut() {
-                *v *= scale;
-            }
+            normalize_embedding(&mut response.results);
         }
 
         // Timings
@@ -341,6 +336,12 @@ impl Infer {
             return Err(TextEmbeddingsError::Backend(BackendError::Inference(
                 message,
             )));
+        }
+        if !pooling && !self.backend.supports_token_embeddings {
+            let message = "The model does not provide token embeddings for `embed_all`".to_string();
+            metrics::counter!("te_request_failure", "err" => "model_type").increment(1);
+            tracing::error!("{message}");
+            return Err(BackendError::Inference(message).into());
         }
 
         let counter = metrics::counter!("te_embed_count");
@@ -458,18 +459,11 @@ impl Infer {
         };
 
         if !raw_scores {
-            // Softmax
-            if response.results.len() > 1 {
-                if let Err(err) = softmax(&mut response.results) {
-                    let counter = metrics::counter!("te_request_failure", "err" => "inference");
-                    counter.increment(1);
-                    tracing::error!("{err}");
-                    return Err(TextEmbeddingsError::Backend(err));
-                }
-            }
-            // Sigmoid
-            else {
-                response.results[0] = 1.0 / (1.0 + (-response.results[0]).exp());
+            if let Err(err) = apply_activation(&mut response.results, self.multi_label) {
+                let counter = metrics::counter!("te_request_failure", "err" => "inference");
+                counter.increment(1);
+                tracing::error!("{err}");
+                return Err(TextEmbeddingsError::Backend(err));
             }
         }
 
@@ -544,6 +538,8 @@ async fn batching_task(queue: Queue, notify: Arc<Notify>, embed_sender: mpsc::Se
 #[instrument(skip_all)]
 async fn backend_task(backend: Backend, mut embed_receiver: mpsc::Receiver<NextBatch>) {
     while let Some(batch) = embed_receiver.recv().await {
+        record_batch_dispatched(batch.0.len());
+
         match &backend.model_type {
             ModelType::Classifier => {
                 let results = backend.predict(batch.1).await;
@@ -622,6 +618,40 @@ async fn backend_task(backend: Backend, mut embed_receiver: mpsc::Receiver<NextB
     }
 }
 
+fn normalize_embedding(values: &mut [f32]) {
+    let norm = values
+        .iter()
+        .map(|&v| f64::from(v).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    if norm == 0.0 {
+        return;
+    }
+    let scale = norm.recip();
+    for v in values {
+        *v = (f64::from(*v) * scale) as f32;
+    }
+}
+
+/// In-place activation over classification scores.
+///
+/// A sigmoid is applied to every score for a single-class model or when `multi_label` is set,
+/// otherwise a softmax over all the scores.
+fn apply_activation(scores: &mut [f32], multi_label: bool) -> Result<(), BackendError> {
+    if scores.iter().any(|score| !score.is_finite()) {
+        return Err(BackendError::Inference("score is not finite".to_string()));
+    }
+
+    if multi_label || scores.len() == 1 {
+        for v in scores.iter_mut() {
+            *v = 1.0 / (1.0 + (-*v).exp());
+        }
+        Ok(())
+    } else {
+        softmax(scores)
+    }
+}
+
 /// In-place softmax over classification scores.
 ///
 /// Returns an error if any score is not finite.
@@ -679,6 +709,70 @@ pub struct AllEmbeddingsInferResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_zero_embedding() {
+        let mut values = [0.0, 0.0];
+        normalize_embedding(&mut values);
+        assert_eq!(values, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn normalize_small_nonzero_embedding() {
+        let mut values = [f32::from_bits(1), 0.0];
+        normalize_embedding(&mut values);
+        assert_eq!(values, [1.0, 0.0]);
+    }
+
+    #[test]
+    fn activation_rejects_non_finite_scores() {
+        for multi_label in [false, true] {
+            for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                for mut scores in [vec![value], vec![1.0, value, 3.0]] {
+                    let original: Vec<_> = scores.iter().map(|s| s.to_bits()).collect();
+                    let error = apply_activation(&mut scores, multi_label).unwrap_err();
+                    assert!(matches!(error, BackendError::Inference(_)));
+                    assert_eq!(
+                        scores.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+                        original
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_label_handles_large_finite_scores() {
+        let mut scores = [-1000.0, 0.0, 1000.0];
+        apply_activation(&mut scores, true).unwrap();
+        assert_eq!(scores, [0.0, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn multi_label_applies_sigmoid_to_each_score() {
+        let mut scores = vec![2.0, -1.0, 0.5];
+        apply_activation(&mut scores, true).unwrap();
+        for (actual, expected) in scores.iter().zip([0.8807971, 0.26894143, 0.62245935]) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+        assert!((scores.iter().sum::<f32>() - 1.0).abs() > 0.1);
+    }
+
+    #[test]
+    fn single_label_applies_sigmoid() {
+        for multi_label in [false, true] {
+            let mut scores = vec![0.0];
+            apply_activation(&mut scores, multi_label).unwrap();
+            assert!((scores[0] - 0.5).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn multi_class_applies_softmax() {
+        let mut scores = vec![2.0, -1.0, 0.5];
+        apply_activation(&mut scores, false).unwrap();
+        assert!((scores.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    }
 
     #[test]
     fn softmax_normalizes_scores() {

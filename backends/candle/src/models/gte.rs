@@ -21,8 +21,8 @@ pub struct GTEConfig {
     pub hidden_act: HiddenAct,
     pub max_position_embeddings: usize,
     pub type_vocab_size: usize,
-    pub layer_norm_type: String,
     pub layer_norm_eps: f32,
+    #[serde(default = "default_position_embedding_type")]
     pub position_embedding_type: PositionEmbeddingType,
     pub rope_theta: Option<f32>,
     pub rope_parameters: Option<RopeParameters>,
@@ -32,6 +32,26 @@ pub struct GTEConfig {
     #[serde(default)]
     pub logn_attention_clip1: bool,
     pub id2label: Option<HashMap<String, String>>,
+}
+
+impl GTEConfig {
+    pub(super) fn rotary_inv_freqs(&self, device: &Device) -> Result<Tensor> {
+        let dim = self.hidden_size / self.num_attention_heads;
+        if let Some(params) = &self.rope_parameters {
+            return params.scale(get_inv_freqs(dim, params.rope_theta, device, None)?);
+        }
+
+        let Some(theta) = self.rope_theta else {
+            candle::bail!("Neither `rope_theta` nor `rope_parameters.rope_theta` are defined in the `config.json`");
+        };
+        tracing::warn!("Legacy GTE RoPE fields in `config.json` are deprecated as of TEI 1.11.0. Use a model revision with `rope_parameters` when available.");
+        get_inv_freqs(dim, theta, device, self.rope_scaling.as_ref())
+    }
+}
+
+// Native Transformers GTE configs have no `position_embedding_type`, and GTE always uses rope
+fn default_position_embedding_type() -> PositionEmbeddingType {
+    PositionEmbeddingType::Rope
 }
 
 struct GTEAttention {
@@ -415,23 +435,7 @@ impl GTEModel {
             Self::inner_load(vb.pp("new"), config)
                 .or_else(|_| Self::inner_load(vb.clone(), config))?;
 
-        // NOTE: https://github.com/huggingface/transformers/pull/39847
-        let rope_theta = match config.rope_theta {
-            Some(rope_theta) => rope_theta,
-            None => match &config.rope_parameters {
-                Some(rope_parameters) => rope_parameters.rope_theta,
-                None => candle::bail!("Neither `rope_theta` nor `rope_parameters.rope_theta` are defined in the `config.json`"),
-            },
-        };
-
-        let rotary_dim = encoder.layers[0].attention.attention_head_size;
-        let inv_freqs = get_inv_freqs(
-            rotary_dim,
-            rope_theta,
-            vb.device(),
-            config.rope_scaling.as_ref(),
-        )?;
-
+        let inv_freqs = config.rotary_inv_freqs(vb.device())?;
         let rotary_cache =
             get_cos_sin(config.max_position_embeddings, &inv_freqs, vb.dtype(), true)?;
 
@@ -447,7 +451,7 @@ impl GTEModel {
             device: vb.device().clone(),
             dtype: vb.dtype(),
             span: tracing::span!(tracing::Level::TRACE, "model"),
-            rotary_dim,
+            rotary_dim: config.hidden_size / config.num_attention_heads,
         })
     }
 
@@ -494,6 +498,8 @@ impl GTEModel {
 
         let shape = (batch_size, max_length);
 
+        // Bool to know if we need to use the attention mask
+        let mut masking = false;
         let (input_ids, type_ids, position_ids, input_lengths, attention_bias, attention_mask) =
             if batch_size > 1 {
                 // Prepare padded batch
@@ -505,8 +511,6 @@ impl GTEModel {
                 let mut attention_mask = Vec::with_capacity(elems);
                 let mut attention_bias = Vec::with_capacity(elems);
                 let mut input_lengths = Vec::with_capacity(batch_size);
-                // Bool to know if we need to use the attention mask
-                let mut masking = false;
 
                 for i in 0..batch_size {
                     let start = batch.cumulative_seq_lengths[i] as usize;
@@ -598,7 +602,7 @@ impl GTEModel {
         let input_ids = Tensor::from_vec(input_ids, shape, &self.device)?;
         let type_ids = Tensor::from_vec(type_ids, shape, &self.device)?;
         let position_ids = Tensor::from_vec(position_ids, batch_size * max_length, &self.device)?;
-        let input_lengths =
+        let mut input_lengths =
             Tensor::from_vec(input_lengths, (batch_size, 1), &self.device)?.to_dtype(self.dtype)?;
 
         let cos = self.rotary_cache.0.index_select(&position_ids, 0)?;
@@ -636,6 +640,7 @@ impl GTEModel {
 
                 // Select values in the batch
                 outputs = outputs.index_select(&pooled_indices, 0)?;
+                input_lengths = input_lengths.index_select(&pooled_indices, 0)?;
                 Some(pooled_indices)
             } else {
                 None
@@ -677,7 +682,7 @@ impl GTEModel {
             // We need to remove the padding tokens only if batch_size > 1 and there are some
             // member of the batch that require pooling
             // or if batch_size > 1 and the members of the batch have different lengths
-            if (attention_mask.is_some() || has_pooling_requests) && batch_size > 1 {
+            if (masking || has_pooling_requests) && batch_size > 1 {
                 let mut final_indices: Vec<u32> = Vec::with_capacity(batch_size * max_length);
 
                 for i in batch.raw_indices.into_iter() {

@@ -232,7 +232,34 @@ impl NomicRouter {
         let weights = self.layer.forward(&weights)?.to_dtype(DType::F32)?;
         let weights = candle_nn::ops::softmax_last_dim(&weights)?;
 
-        let TopKOutput { values, indices } = weights.topk(self.moe_top_k)?;
+        // candle's CUDA arg_sort kernel (used by `topk`) is launched with one
+        // grid.y block per row and gridDim.y is capped at 65535, so `topk` on
+        // more than 65535 rows fails with CUDA_ERROR_INVALID_VALUE. Chunk the
+        // routing weights to stay under the limit.
+        const MAX_TOPK_ROWS: usize = 65535;
+        let nrows = weights.dim(0)?;
+        let (values, indices) = if nrows > MAX_TOPK_ROWS {
+            let mut values_chunks = Vec::with_capacity(nrows.div_ceil(MAX_TOPK_ROWS));
+            let mut indices_chunks = Vec::with_capacity(nrows.div_ceil(MAX_TOPK_ROWS));
+            for start in (0..nrows).step_by(MAX_TOPK_ROWS) {
+                let len = usize::min(MAX_TOPK_ROWS, nrows - start);
+                // `narrow` keeps the parent's start offset, which candle's CPU
+                // arg_sort ignores, so force a fresh, offset-free copy.
+                let TopKOutput { values, indices } = weights
+                    .narrow(0, start, len)?
+                    .force_contiguous()?
+                    .topk(self.moe_top_k)?;
+                values_chunks.push(values);
+                indices_chunks.push(indices);
+            }
+            (
+                Tensor::cat(&values_chunks, 0)?,
+                Tensor::cat(&indices_chunks, 0)?,
+            )
+        } else {
+            let TopKOutput { values, indices } = weights.topk(self.moe_top_k)?;
+            (values, indices)
+        };
 
         let values = values.to_dtype(hidden_states.dtype())?;
 
@@ -754,6 +781,8 @@ impl NomicBertModel {
 
         let shape = (batch_size, max_length);
 
+        // Bool to know if we need to use the attention mask
+        let mut masking = false;
         let (input_ids, type_ids, position_ids, input_lengths, attention_bias, attention_mask) =
             if batch_size > 1 {
                 // Prepare padded batch
@@ -765,8 +794,6 @@ impl NomicBertModel {
                 let mut attention_mask = Vec::with_capacity(elems);
                 let mut attention_bias = Vec::with_capacity(elems);
                 let mut input_lengths = Vec::with_capacity(batch_size);
-                // Bool to know if we need to use the attention mask
-                let mut masking = false;
 
                 for i in 0..batch_size {
                     let start = batch.cumulative_seq_lengths[i] as usize;
@@ -858,7 +885,7 @@ impl NomicBertModel {
         let input_ids = Tensor::from_vec(input_ids, shape, &self.device)?;
         let type_ids = Tensor::from_vec(type_ids, shape, &self.device)?;
         let position_ids = Tensor::from_vec(position_ids, batch_size * max_length, &self.device)?;
-        let input_lengths =
+        let mut input_lengths =
             Tensor::from_vec(input_lengths, (batch_size, 1), &self.device)?.to_dtype(self.dtype)?;
 
         let (cos, sin) = if self.scaled_rotary_cache.is_some()
@@ -906,6 +933,7 @@ impl NomicBertModel {
 
                 // Select values in the batch
                 outputs = outputs.index_select(&pooled_indices, 0)?;
+                input_lengths = input_lengths.index_select(&pooled_indices, 0)?;
                 Some(pooled_indices)
             } else {
                 None
@@ -947,7 +975,7 @@ impl NomicBertModel {
             // We need to remove the padding tokens only if batch_size > 1 and there are some
             // member of the batch that require pooling
             // or if batch_size > 1 and the members of the batch have different lengths
-            if (attention_mask.is_some() || has_pooling_requests) && batch_size > 1 {
+            if (masking || has_pooling_requests) && batch_size > 1 {
                 let mut final_indices: Vec<u32> = Vec::with_capacity(batch_size * max_length);
 
                 for i in batch.raw_indices.into_iter() {
@@ -986,5 +1014,42 @@ impl Model for NomicBertModel {
 
     fn embed(&self, batch: Batch) -> Result<(Option<Tensor>, Option<Tensor>)> {
         self.forward(batch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_router_matches_unchunked_cpu_topk() -> Result<()> {
+        let device = &Device::Cpu;
+        let router = NomicRouter {
+            layer: Linear::new(Tensor::eye(8, DType::F32, device)?, None, None),
+            moe_top_k: 2,
+            span: tracing::Span::none(),
+        };
+        for nrows in [65_535, 65_536, 131_071] {
+            let data: Vec<f32> = (0..nrows * 8)
+                .map(|i| ((i * 13 + i / 8 * 3) % 97) as f32 / 97.0)
+                .collect();
+            let input = Tensor::from_vec(data, (nrows, 8), device)?;
+            let reference = candle_nn::ops::softmax_last_dim(&input)?.topk(2)?;
+            let (values, indices) = router.forward(&input)?;
+            let actual_indices = indices.to_vec2::<u32>()?;
+            let expected_indices = reference.indices.to_vec2::<u32>()?;
+            let actual_values = values.to_vec2::<f32>()?;
+            let expected_values = reference.values.to_vec2::<f32>()?;
+            for row in 0..nrows {
+                assert_eq!(
+                    actual_indices[row], expected_indices[row],
+                    "rows={nrows}, row={row}"
+                );
+                for (actual, expected) in actual_values[row].iter().zip(&expected_values[row]) {
+                    assert!((actual - expected).abs() < 1e-6, "rows={nrows}, row={row}");
+                }
+            }
+        }
+        Ok(())
     }
 }
