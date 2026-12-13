@@ -937,9 +937,44 @@ mod max_input_length_tests {
     }
 
     #[test]
-    fn sentence_transformers_length_above_capacity_is_kept() {
-        let length = resolve_max_input_length(None, Some(1024), Some(512), 0, 16384, true).unwrap();
+    fn sentence_transformers_length_above_capacity_warns_and_is_kept() {
+        #[derive(Clone, Default)]
+        struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Buffer {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buffer {
+            type Writer = Buffer;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buffer = Buffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        let length = tracing::subscriber::with_default(subscriber, || {
+            resolve_max_input_length(None, Some(1024), Some(512), 0, 16384, true).unwrap()
+        });
         assert_eq!(length, 1024);
+
+        let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("effective maximum input length (1024 tokens)"));
+        assert!(output.contains("model configuration (512 tokens)"));
     }
 
     #[test]

@@ -90,9 +90,13 @@ def test_get_model_forwards_max_input_length():
     assert captured["max_input_length"] == 999
 
 
-def make_default_model_class():
-    class FakeModel:
+def make_default_model_class(config=None):
+    if config is None:
         config = SimpleNamespace(model_type="bert", hidden_size=8)
+
+    class FakeModel:
+        def __init__(self):
+            self.config = config
 
         def to(self, *args, **kwargs):
             return self
@@ -135,6 +139,24 @@ def test_default_model_override_skips_config_fields():
 
     with pytest.raises(AttributeError):
         model_class(Path("unused"), torch.device("cpu"), torch.float32)
+
+
+def test_default_model_roberta_override_skips_position_offset():
+    model_class = make_default_model_class(
+        SimpleNamespace(
+            model_type="roberta",
+            hidden_size=8,
+            pad_token_id=1,
+            max_position_embeddings=512,
+        )
+    )
+    model = model_class(
+        Path("unused"), torch.device("cpu"), torch.float32, max_input_length=777
+    )
+    assert model.max_input_length == 777
+
+    model = model_class(Path("unused"), torch.device("cpu"), torch.float32)
+    assert model.max_input_length == 510
 
 
 def test_flash_bert_override_skips_config_fields():

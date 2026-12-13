@@ -151,7 +151,7 @@ jobs:
         with:
           script: |
             const fs = require('node:fs');
-            const httpTests = ['test_http_embed', 'test_http_rerank']
+            const httpTests = ['test_http_embed', 'test_http_max_input_length', 'test_http_rerank']
               .filter(name => fs.existsSync(`router/tests/${name}.rs`));
             const grpcTests = ['test_grpc_rerank']
               .filter(name => fs.existsSync(`router/tests/${name}.rs`));
@@ -262,7 +262,7 @@ jobs:
           for target in "${targets[@]}"; do
             [[ "$target" =~ ^test_[a-z0-9_]+$ ]] || exit 1
             case "$target" in
-              test_http_embed|test_http_rerank) http_args+=(--test "$target") ;;
+              test_http_embed|test_http_max_input_length|test_http_rerank) http_args+=(--test "$target") ;;
               test_grpc_rerank) grpc_args+=(--test "$target") ;;
               *) candle_args+=(--test "$target") ;;
             esac
