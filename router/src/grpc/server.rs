@@ -82,7 +82,7 @@ impl TextEmbeddingsService {
         let start_time = Instant::now();
 
         let compute_chars = request.inputs.chars().count();
-        let truncation_direction = convert_truncation_direction(request.truncation_direction);
+        let truncation_direction = convert_truncation_direction(request.truncation_direction)?;
         let response = self
             .infer
             .embed_pooled(
@@ -140,7 +140,7 @@ impl TextEmbeddingsService {
         let start_time = Instant::now();
 
         let compute_chars = request.inputs.chars().count();
-        let truncation_direction = convert_truncation_direction(request.truncation_direction);
+        let truncation_direction = convert_truncation_direction(request.truncation_direction)?;
         let response = self
             .infer
             .embed_sparse(
@@ -206,7 +206,7 @@ impl TextEmbeddingsService {
         let start_time = Instant::now();
 
         let compute_chars = request.inputs.chars().count();
-        let truncation_direction = convert_truncation_direction(request.truncation_direction);
+        let truncation_direction = convert_truncation_direction(request.truncation_direction)?;
         let response = self
             .infer
             .embed_all(
@@ -724,7 +724,7 @@ impl grpc::predict_server::Predict for TextEmbeddingsService {
             .map_err(ErrorResponse::from)?;
 
         let request = request.into_inner();
-        let truncation_direction = convert_truncation_direction(request.truncation_direction);
+        let truncation_direction = convert_truncation_direction(request.truncation_direction)?;
         let (response, metadata) = self
             .predict_inner(
                 request.inputs,
@@ -774,7 +774,7 @@ impl grpc::predict_server::Predict for TextEmbeddingsService {
             .try_acquire_permit()
             .map_err(ErrorResponse::from)?;
 
-        let truncation_direction = convert_truncation_direction(request.truncation_direction);
+        let truncation_direction = convert_truncation_direction(request.truncation_direction)?;
         let (response, metadata) = self
             .predict_inner(
                 inputs,
@@ -805,7 +805,7 @@ impl grpc::predict_server::Predict for TextEmbeddingsService {
         // Clone for move below
         let clone = self.clone();
         let function = |req: PredictRequest, permit: OwnedSemaphorePermit| async move {
-            let truncation_direction = convert_truncation_direction(req.truncation_direction);
+            let truncation_direction = convert_truncation_direction(req.truncation_direction)?;
             clone
                 .predict_inner(
                     req.inputs,
@@ -845,7 +845,7 @@ impl grpc::predict_server::Predict for TextEmbeddingsService {
                 }
             };
 
-            let truncation_direction = convert_truncation_direction(req.truncation_direction);
+            let truncation_direction = convert_truncation_direction(req.truncation_direction)?;
             clone
                 .predict_inner(
                     inputs,
@@ -966,7 +966,7 @@ impl grpc::rerank_server::Rerank for TextEmbeddingsService {
         let mut futures = Vec::with_capacity(batch_size);
         let query_chars = request.query.chars().count();
         let mut total_compute_chars = query_chars * batch_size;
-        let truncation_direction = convert_truncation_direction(request.truncation_direction);
+        let truncation_direction = convert_truncation_direction(request.truncation_direction)?;
 
         for text in &request.texts {
             total_compute_chars += text.chars().count();
@@ -1204,7 +1204,7 @@ impl grpc::rerank_server::Rerank for TextEmbeddingsService {
             total_compute_chars += request.query.chars().count();
             total_compute_chars += request.text.chars().count();
 
-            let truncation_direction = convert_truncation_direction(request.truncation_direction);
+            let truncation_direction = convert_truncation_direction(request.truncation_direction)?;
             rerank_sender
                 .send((
                     (
@@ -1539,9 +1539,51 @@ impl From<ErrorResponse> for Status {
     }
 }
 
-fn convert_truncation_direction(value: i32) -> tokenizers::TruncationDirection {
-    match TruncationDirection::try_from(value).expect("Unexpected enum value") {
-        TruncationDirection::Right => tokenizers::TruncationDirection::Right,
-        TruncationDirection::Left => tokenizers::TruncationDirection::Left,
+fn convert_truncation_direction(
+    value: i32,
+) -> Result<tokenizers::TruncationDirection, ErrorResponse> {
+    // proto3 enums are open: a client can send any value, not only the declared ones
+    match TruncationDirection::try_from(value) {
+        Ok(TruncationDirection::Right) => Ok(tokenizers::TruncationDirection::Right),
+        Ok(TruncationDirection::Left) => Ok(tokenizers::TruncationDirection::Left),
+        Err(_) => {
+            let message = format!(
+                "`truncation_direction` must be TRUNCATION_DIRECTION_RIGHT (0) or TRUNCATION_DIRECTION_LEFT (1). Given: {value}"
+            );
+            tracing::error!("{message}");
+            metrics::counter!("te_request_failure", "err" => "validation").increment(1);
+            Err(ErrorResponse {
+                error: message,
+                error_type: ErrorType::Validation,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_truncation_direction_is_an_invalid_argument() {
+        assert_eq!(
+            convert_truncation_direction(0).ok(),
+            Some(tokenizers::TruncationDirection::Right)
+        );
+        assert_eq!(
+            convert_truncation_direction(1).ok(),
+            Some(tokenizers::TruncationDirection::Left)
+        );
+
+        // A value outside the enum used to panic the request handler
+        let result = std::panic::catch_unwind(|| convert_truncation_direction(7));
+        let err = match result {
+            Ok(Err(err)) => err,
+            Ok(Ok(direction)) => panic!("expected an error, got {direction:?}"),
+            Err(_) => panic!("an unknown `truncation_direction` panicked the handler"),
+        };
+        let status = Status::from(err);
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert!(status.message().contains("Given: 7"), "{status:?}");
     }
 }
