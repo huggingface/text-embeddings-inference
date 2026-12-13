@@ -150,6 +150,15 @@ Options:
           [env: PORT=]
           [default: 3000]
 
+      --root-path <ROOT_PATH>
+          Root path to mount all HTTP routes under.
+
+          For example, `--root-path jinaai/jina-embeddings-v2-base-en` serves the OpenAI-compatible embeddings route at `/jinaai/jina-embeddings-v2-base-en/v1/embeddings`.
+
+          Unused for gRPC servers.
+
+          [env: ROOT_PATH=]
+
       --uds-path <UDS_PATH>
           The name of the unix socket some text-embeddings-inference backends will use as they communicate internally with gRPC
 
@@ -205,10 +214,11 @@ Options:
           [possible values: grpc, http-proto]
 
       --prometheus-port <PROMETHEUS_PORT>
-          The Prometheus port to listen on
+          The HTTP port for Prometheus metrics.
+
+          HTTP servers share the API port by default. Set a different port to serve metrics separately and remove `/metrics` from the API port. gRPC servers default to 9000.
 
           [env: PROMETHEUS_PORT=]
-          [default: 9000]
 
       --cors-allow-origin <CORS_ALLOW_ORIGIN>
           Unused for gRPC servers

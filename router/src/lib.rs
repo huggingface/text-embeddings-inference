@@ -62,6 +62,7 @@ pub async fn run(
     hf_token: Option<String>,
     hostname: Option<String>,
     port: u16,
+    root_path: Option<String>,
     uds_path: Option<String>,
     huggingface_hub_cache: Option<String>,
     payload_limit: usize,
@@ -69,7 +70,7 @@ pub async fn run(
     otlp_endpoint: Option<String>,
     otlp_service_name: String,
     otlp_protocol: OtlpProtocol,
-    prometheus_port: u16,
+    prometheus_port: Option<u16>,
     cors_allow_origin: Option<Vec<String>>,
 ) -> Result<()> {
     let model_id_path = Path::new(&model_id);
@@ -131,6 +132,9 @@ pub async fn run(
     if config.model_type == "embedding_gemma2" {
         config.max_position_embeddings = config.max_position_embeddings.map(|v| v.min(8192));
     }
+
+    // Classification scores are independent sigmoids rather than a softmax for multi-label models
+    let multi_label = config.problem_type.as_deref() == Some("multi_label_classification");
 
     // Set model type from config
     let backend_model_type = get_backend_model_type(&config, &model_root, pooling)?;
@@ -348,7 +352,13 @@ pub async fn run(
     );
 
     // Create infer task
-    let infer = Infer::new(tokenization, queue, max_concurrent_requests, backend);
+    let infer = Infer::new(
+        tokenization,
+        queue,
+        max_concurrent_requests,
+        backend,
+        multi_label,
+    );
 
     // Endpoint info
     let info = Info {
@@ -390,7 +400,11 @@ pub async fn run(
         }
     };
 
-    let prom_builder = prometheus::prometheus_builer(addr, prometheus_port, info.max_input_length)?;
+    let prom_builder = prometheus::prometheus_builer(
+        addr,
+        prometheus_port.unwrap_or(9000),
+        info.max_input_length,
+    )?;
 
     #[cfg(all(feature = "grpc", feature = "http"))]
     compile_error!("Features `http` and `grpc` cannot be enabled at the same time.");
@@ -408,18 +422,21 @@ pub async fn run(
             info,
             addr,
             prom_builder,
+            prometheus_port,
             payload_limit,
             api_key,
             cors_allow_origin,
+            root_path,
         )
         .await
     }
 
     #[cfg(feature = "grpc")]
     {
-        // cors_allow_origin and payload_limit are not used for gRPC servers
+        // cors_allow_origin, payload_limit and root_path are not used for gRPC servers
         let _ = cors_allow_origin;
         let _ = payload_limit;
+        let _ = root_path;
         grpc::server::run(infer, info, addr, prom_builder, api_key).await
     }
 }
@@ -432,10 +449,10 @@ fn get_backend_model_type(
     for arch in &config.architectures {
         // Edge case affecting `Alibaba-NLP/gte-multilingual-base` and possibly other fine-tunes of
         // the same base model. More context at https://huggingface.co/Alibaba-NLP/gte-multilingual-base/discussions/7
-        if arch == "NewForTokenClassification"
+        if (arch == "NewForTokenClassification" || arch == "GteForTokenClassification")
             && (config.id2label.is_none() | config.label2id.is_none())
         {
-            tracing::warn!("Provided `--model-id` is likely an AlibabaNLP GTE model, but the `config.json` contains the architecture `NewForTokenClassification` but it doesn't contain the `id2label` and `label2id` mapping, so `NewForTokenClassification` architecture will be ignored.");
+            tracing::warn!("Provided `--model-id` is likely an AlibabaNLP GTE model, but the `config.json` contains the architecture `{arch}` but it doesn't contain the `id2label` and `label2id` mapping, so `{arch}` architecture will be ignored.");
             continue;
         }
 
@@ -502,6 +519,7 @@ pub struct ModelConfig {
     pub text_config: Option<TextConfig>,
     pub id2label: Option<HashMap<String, String>>,
     pub label2id: Option<HashMap<String, usize>>,
+    pub problem_type: Option<String>,
     pub auto_map: Option<HashMap<String, String>>,
 }
 

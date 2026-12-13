@@ -151,6 +151,15 @@ struct Args {
     #[clap(default_value = "3000", long, short, env)]
     port: u16,
 
+    /// Root path to mount all HTTP routes under.
+    ///
+    /// For example, `--root-path jinaai/jina-embeddings-v2-base-en` serves the
+    /// OpenAI-compatible embeddings route at `/jinaai/jina-embeddings-v2-base-en/v1/embeddings`.
+    ///
+    /// Unused for gRPC servers.
+    #[clap(long, env)]
+    root_path: Option<String>,
+
     /// The name of the unix socket some text-embeddings-inference backends will use as they
     /// communicate internally with gRPC.
     #[clap(default_value = "/tmp/text-embeddings-inference-server", long, env)]
@@ -171,6 +180,7 @@ struct Args {
     ///
     /// By default the server responds to every request. With an api key set, the requests must have the Authorization header set with the api key as Bearer token.
     #[clap(long, env)]
+    #[redact]
     api_key: Option<String>,
 
     /// Outputs the logs in JSON format (useful for telemetry).
@@ -197,9 +207,12 @@ struct Args {
     #[clap(default_value = "grpc", long, env, value_enum)]
     otlp_protocol: OtlpProtocol,
 
-    /// The Prometheus port to listen on.
-    #[clap(default_value = "9000", long, env)]
-    prometheus_port: u16,
+    /// The HTTP port for Prometheus metrics.
+    ///
+    /// HTTP servers share the API port by default. Set a different port to serve metrics
+    /// separately and remove `/metrics` from the API port. gRPC servers default to 9000.
+    #[clap(long, env)]
+    prometheus_port: Option<u16>,
 
     /// Unused for gRPC servers
     #[clap(long, env)]
@@ -265,6 +278,7 @@ async fn main() -> Result<()> {
         token,
         Some(args.hostname),
         args.port,
+        args.root_path,
         Some(args.uds_path),
         args.huggingface_hub_cache,
         args.payload_limit,
@@ -282,4 +296,22 @@ async fn main() -> Result<()> {
         global::shutdown_tracer_provider();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_redacts_api_key() {
+        let args = Args::parse_from([
+            "text-embeddings-router",
+            "--model-id",
+            "my-model",
+            "--api-key",
+            "super-secret-api-key",
+        ]);
+        let rendered = format!("{args:?}");
+        assert!(!rendered.contains("super-secret-api-key"), "{rendered}");
+    }
 }

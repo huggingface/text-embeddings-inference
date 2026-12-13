@@ -83,12 +83,13 @@ pub async fn start_server_with_ports(
             port,
             None,
             None,
+            None,
             2_000_000,
             None,
             None,
             "text-embeddings-inference.server".to_owned(),
             OtlpProtocol::Grpc,
-            prometheus_port,
+            Some(prometheus_port),
             None,
         )
     });

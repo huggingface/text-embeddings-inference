@@ -2,7 +2,7 @@ use crate::layers::{
     apply_rotary, get_cos_sin, get_cublas_lt_wrapper, get_inv_freqs, HiddenAct, Linear,
     RopeParameters,
 };
-use crate::models::Model;
+use crate::models::{AttentionType, Model, RopeParametersByAttention};
 
 use candle::{DType, Device, IndexOp, Result, Tensor, D};
 use candle_nn::{Embedding, Module, VarBuilder};
@@ -23,14 +23,49 @@ pub struct Gemma3Config {
     pub num_key_value_heads: usize,
     pub query_pre_attn_scalar: usize,
     pub rms_norm_eps: f32,
-    pub rope_local_base_freq: f32,
+    pub rope_local_base_freq: Option<f32>,
     pub rope_theta: Option<f32>,
-    pub rope_parameters: Option<RopeParameters>,
+    rope_parameters: Option<Gemma3RopeParameters>,
     pub sliding_window: Option<usize>,
-    #[serde(rename = "_sliding_window_pattern")]
-    pub sliding_window_pattern: usize,
+    #[serde(rename = "_sliding_window_pattern", alias = "sliding_window_pattern")]
+    pub sliding_window_pattern: Option<usize>,
+    layer_types: Option<Vec<AttentionType>>,
     pub use_bidirectional_attention: bool,
     pub vocab_size: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+enum Gemma3RopeParameters {
+    Flat(RopeParameters),
+    ByAttention(RopeParametersByAttention),
+}
+
+impl Gemma3Config {
+    fn rotary_inv_freqs(
+        &self,
+        attention_type: AttentionType,
+        dim: usize,
+        device: &Device,
+    ) -> Result<Tensor> {
+        if let Some(Gemma3RopeParameters::ByAttention(params)) = &self.rope_parameters {
+            if let Some(params) = params.get(attention_type) {
+                return params.scale(get_inv_freqs(dim, params.rope_theta, device, None)?);
+            }
+        }
+
+        let theta = match attention_type {
+            AttentionType::FullAttention => self
+                .rope_theta
+                .or(match &self.rope_parameters {
+                    Some(Gemma3RopeParameters::Flat(params)) => Some(params.rope_theta),
+                    _ => None,
+                })
+                .unwrap_or(1_000_000.0),
+            AttentionType::SlidingAttention => self.rope_local_base_freq.unwrap_or(10_000.0),
+        };
+        get_inv_freqs(dim, theta, device, None)
+    }
 }
 
 #[derive(Debug)]
@@ -131,11 +166,6 @@ impl Gemma3RMSNorm {
     }
 }
 
-enum Gemma3AttentionType {
-    FullAttention,
-    SlidingAttention,
-}
-
 struct Gemma3Attention {
     qkv_proj: Linear,
     o_proj: Linear,
@@ -158,7 +188,7 @@ impl Gemma3Attention {
     pub fn load(
         vb: VarBuilder,
         config: &Gemma3Config,
-        attention_type: Gemma3AttentionType,
+        attention_type: AttentionType,
     ) -> Result<Self> {
         let num_attention_heads = config.num_attention_heads;
         let attention_head_size = config
@@ -218,7 +248,7 @@ impl Gemma3Attention {
         let scaling = 1.0 / (config.query_pre_attn_scalar as f64).sqrt();
 
         match attention_type {
-            Gemma3AttentionType::FullAttention => Ok(Self {
+            AttentionType::FullAttention => Ok(Self {
                 qkv_proj,
                 o_proj,
                 q_norm,
@@ -231,7 +261,7 @@ impl Gemma3Attention {
                 use_bidirectional_attention: config.use_bidirectional_attention,
                 span: tracing::span!(tracing::Level::TRACE, "full_attention"),
             }),
-            Gemma3AttentionType::SlidingAttention => Ok(Self {
+            AttentionType::SlidingAttention => Ok(Self {
                 qkv_proj,
                 o_proj,
                 q_norm,
@@ -520,6 +550,7 @@ impl Gemma3MLP {
 }
 
 struct Gemma3Layer {
+    attention_type: AttentionType,
     input_layernorm: Gemma3RMSNorm,
     self_attn: Gemma3Attention,
     post_attention_layernorm: Gemma3RMSNorm,
@@ -535,7 +566,7 @@ impl Gemma3Layer {
     pub fn load(
         vb: VarBuilder,
         config: &Gemma3Config,
-        attention_type: Gemma3AttentionType,
+        attention_type: AttentionType,
     ) -> Result<Self> {
         let input_layernorm = Gemma3RMSNorm::load(
             vb.pp("input_layernorm"),
@@ -562,6 +593,7 @@ impl Gemma3Layer {
         )?;
 
         Ok(Self {
+            attention_type,
             input_layernorm,
             self_attn,
             post_attention_layernorm,
@@ -664,11 +696,23 @@ impl Gemma3Model {
 
         let embed_tokens = Gemma3Embedding::load(vb.pp("embed_tokens"), config)?;
 
+        let sliding_window_pattern = config.sliding_window_pattern.unwrap_or(6);
+        if let Some(layer_types) = &config.layer_types {
+            if layer_types.len() != config.num_hidden_layers {
+                candle::bail!("`layer_types` must contain one entry per Gemma 3 layer");
+            }
+        } else if sliding_window_pattern == 0 {
+            candle::bail!("`_sliding_window_pattern` must be greater than zero");
+        }
+
         let layers = (0..config.num_hidden_layers)
             .map(|layer_idx| {
-                let attention_type = match (layer_idx + 1) % config.sliding_window_pattern > 0 {
-                    false => Gemma3AttentionType::FullAttention,
-                    true => Gemma3AttentionType::SlidingAttention,
+                let attention_type = match &config.layer_types {
+                    Some(layer_types) => layer_types[layer_idx],
+                    None if (layer_idx + 1).is_multiple_of(sliding_window_pattern) => {
+                        AttentionType::FullAttention
+                    }
+                    None => AttentionType::SlidingAttention,
                 };
                 Gemma3Layer::load(vb.pp(format!("layers.{layer_idx}")), config, attention_type)
             })
@@ -680,21 +724,13 @@ impl Gemma3Model {
             .head_dim
             .unwrap_or(config.hidden_size / config.num_attention_heads);
 
-        // NOTE: https://github.com/huggingface/transformers/pull/39847
-        let rope_theta = match config.rope_theta {
-            Some(rope_theta) => rope_theta,
-            None => match &config.rope_parameters {
-                Some(rope_parameters) => rope_parameters.rope_theta,
-                None => candle::bail!("Neither `rope_theta` nor `rope_parameters.rope_theta` are defined in the `config.json`"),
-            },
-        };
-
-        let inv_freqs = get_inv_freqs(rotary_dim, rope_theta, vb.device(), None)?;
+        let inv_freqs =
+            config.rotary_inv_freqs(AttentionType::FullAttention, rotary_dim, vb.device())?;
         let rotary_cache =
             get_cos_sin(config.max_position_embeddings, &inv_freqs, vb.dtype(), true)?;
 
         let inv_freqs_local =
-            get_inv_freqs(rotary_dim, config.rope_local_base_freq, vb.device(), None)?;
+            config.rotary_inv_freqs(AttentionType::SlidingAttention, rotary_dim, vb.device())?;
         let rotary_cache_local_attention = get_cos_sin(
             config.max_position_embeddings,
             &inv_freqs_local,
@@ -823,7 +859,7 @@ impl Gemma3Model {
         let sin_local = sin_local.reshape((batch_size, 1, max_length, self.rotary_dim))?;
 
         for layer in &self.layers {
-            hidden_states = if layer.self_attn.sliding_window.is_some() {
+            hidden_states = if layer.attention_type == AttentionType::SlidingAttention {
                 layer.forward(
                     &hidden_states,
                     attention_bias.as_ref(),
