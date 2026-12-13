@@ -428,18 +428,7 @@ fn resolve_max_input_length(
 
     let (base_input_length, source) = match max_input_length {
         Some(0) => anyhow::bail!("`--max-input-length` must be at least 1 token"),
-        Some(max_input_length) => {
-            if let Some(effective_capacity) =
-                max_position_embeddings.map(|capacity| capacity.saturating_sub(position_offset))
-            {
-                if max_input_length > effective_capacity {
-                    tracing::warn!(
-                        "`--max-input-length` is set to `{max_input_length}`, which exceeds the maximum length derived from the model configuration (`{effective_capacity}` tokens). Longer inputs may produce incorrect embeddings or fail."
-                    );
-                }
-            }
-            (max_input_length, "the `--max-input-length` option")
-        }
+        Some(max_input_length) => (max_input_length, "the `--max-input-length` option"),
         None => match st_max_seq_length {
             Some(max_seq_length) => (max_seq_length, "the Sentence Transformers config"),
             None => {
@@ -469,7 +458,7 @@ fn resolve_max_input_length(
     }
     tracing::info!("Using maximum input length of {base_input_length} tokens from {source}");
 
-    if base_input_length > max_batch_tokens {
+    let effective_length = if base_input_length > max_batch_tokens {
         if !auto_truncate {
             anyhow::bail!(
                 "The maximum input length is `{base_input_length}` which exceeds `--max-batch-tokens={max_batch_tokens}`. Either increase `--max-batch-tokens` to at least `{base_input_length}`, or set `--auto-truncate true` so that regardless the maximum input length, those are truncated to `{max_batch_tokens}` tokens."
@@ -478,10 +467,22 @@ fn resolve_max_input_length(
         tracing::warn!(
             "The maximum input length is `{base_input_length}` which exceeds `--max-batch-tokens={max_batch_tokens}`. Input sequences will be truncated to `{max_batch_tokens}` tokens, as `--auto-truncate` is either not provided (defaults to true) or provided as true. To avoid truncation, increase `--max-batch-tokens` to at least `{base_input_length}` and set `--auto-truncate false`."
         );
-        return Ok(max_batch_tokens);
+        max_batch_tokens
+    } else {
+        base_input_length
+    };
+
+    if let Some(capacity) =
+        max_position_embeddings.map(|capacity| capacity.saturating_sub(position_offset))
+    {
+        if effective_length > capacity {
+            tracing::warn!(
+                "The effective maximum input length ({effective_length} tokens) exceeds the maximum length derived from the model configuration ({capacity} tokens). Longer inputs may produce incorrect embeddings or fail."
+            );
+        }
     }
 
-    Ok(base_input_length)
+    Ok(effective_length)
 }
 
 fn get_backend_model_type(
@@ -933,6 +934,12 @@ mod max_input_length_tests {
         let length =
             resolve_max_input_length(Some(4096), None, Some(131072), 0, 4096, false).unwrap();
         assert_eq!(length, 4096);
+    }
+
+    #[test]
+    fn sentence_transformers_length_above_capacity_is_kept() {
+        let length = resolve_max_input_length(None, Some(1024), Some(512), 0, 16384, true).unwrap();
+        assert_eq!(length, 1024);
     }
 
     #[test]

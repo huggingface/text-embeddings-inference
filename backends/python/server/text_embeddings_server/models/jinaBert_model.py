@@ -520,7 +520,7 @@ class FlashJinaBert(Model):
         dtype: torch.dtype,
         pool: str = "mean",
         trust_remote: bool = True,
-        max_input_length=None,
+        max_input_length: Optional[int] = None,
     ):
         config = AutoConfig.from_pretrained(model_path, trust_remote_code=trust_remote)
         if max_input_length is not None:

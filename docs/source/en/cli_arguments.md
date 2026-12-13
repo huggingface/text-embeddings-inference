@@ -98,13 +98,13 @@ Options:
           [default: 32]
 
       --max-input-length <MAX_INPUT_LENGTH>
-          Override the maximum input length, in tokens, derived from the model configuration.
+          Override the maximum input length, in tokens, derived from the Sentence Transformers or model configuration.
 
           Use when the model metadata understates the supported sequence length. The value is a token count and includes special tokens.
 
           The effective limit is the smaller of this value and `--max-batch-tokens`. If this value exceeds `--max-batch-tokens`, the server refuses to start when `--auto-truncate` is false. When `--auto-truncate` is true, the server clamps the limit to `--max-batch-tokens`.
 
-          Some backends still require `max_position_embeddings` in the model configuration and may fail to start without it.
+          Some backends still require `max_position_embeddings` or `max_trained_positions`. Without one of these fields, they may fail to start.
 
           [env: MAX_INPUT_LENGTH=]
 

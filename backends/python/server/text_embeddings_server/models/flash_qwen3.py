@@ -398,7 +398,7 @@ class FlashQwen3(Model):
         dtype: torch.dtype,
         pool: str = "cls",
         trust_remote: bool = False,
-        max_input_length=None,
+        max_input_length: Optional[int] = None,
     ):
         config = Qwen3Config.from_pretrained(model_path)
 

@@ -2,7 +2,7 @@ import inspect
 import torch
 
 from pathlib import Path
-from typing import Type, List
+from typing import List, Optional, Type
 from transformers import AutoModel
 from opentelemetry import trace
 from text_embeddings_server.models.pooling import DefaultPooling
@@ -21,7 +21,7 @@ class DefaultModel(Model):
         dtype: torch.dtype,
         pool: str = "cls",
         trust_remote: bool = False,
-        max_input_length=None,
+        max_input_length: Optional[int] = None,
     ):
         model = (
             AutoModel.from_pretrained(model_path, trust_remote_code=trust_remote)

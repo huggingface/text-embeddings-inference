@@ -33,6 +33,9 @@ def serve(
     pool: str = "cls",
     max_input_length: Optional[int] = None,
 ):
+    if max_input_length is not None and max_input_length < 1:
+        raise typer.BadParameter("--max-input-length must be at least 1")
+
     # Remove default handler
     logger.remove()
     logger.add(

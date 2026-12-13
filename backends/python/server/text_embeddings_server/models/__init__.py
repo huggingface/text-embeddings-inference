@@ -48,7 +48,14 @@ def wrap_model_if_hpu(model_handle, device):
     return model_handle
 
 
-def create_model(model_class, model_path, device, datatype, pool="cls", max_input_length=None):
+def create_model(
+    model_class,
+    model_path,
+    device,
+    datatype,
+    pool="cls",
+    max_input_length: Optional[int] = None,
+):
     """Create a model instance and wrap it if needed."""
     model_handle = model_class(
         model_path,
@@ -61,7 +68,9 @@ def create_model(model_class, model_path, device, datatype, pool="cls", max_inpu
     return wrap_model_if_hpu(model_handle, device)
 
 
-def get_model(model_path: Path, dtype: Optional[str], pool: str, max_input_length=None):
+def get_model(
+    model_path: Path, dtype: Optional[str], pool: str, max_input_length: Optional[int] = None
+):
     if dtype == "float32":
         datatype = torch.float32
     elif dtype == "float16":

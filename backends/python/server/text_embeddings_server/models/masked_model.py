@@ -2,7 +2,7 @@ import inspect
 import torch
 
 from pathlib import Path
-from typing import Type, List
+from typing import List, Optional, Type
 from transformers import AutoModelForMaskedLM
 from opentelemetry import trace
 
@@ -21,7 +21,7 @@ class MaskedLanguageModel(Model):
         dtype: torch.dtype,
         pool: str = "cls",
         trust_remote: bool = False,
-        max_input_length=None,
+        max_input_length: Optional[int] = None,
     ):
         model = (
             AutoModelForMaskedLM.from_pretrained(
