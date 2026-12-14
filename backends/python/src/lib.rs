@@ -16,6 +16,7 @@ pub struct PythonBackend {
 }
 
 impl PythonBackend {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         model_path: String,
         dtype: String,
@@ -24,6 +25,7 @@ impl PythonBackend {
         otlp_endpoint: Option<String>,
         otlp_service_name: String,
         otlp_protocol: OtlpProtocol,
+        max_input_length: usize,
     ) -> Result<Self, BackendError> {
         let pool = match model_type {
             ModelType::Classifier => Pool::Cls,
@@ -38,6 +40,7 @@ impl PythonBackend {
             otlp_service_name,
             otlp_protocol,
             pool,
+            max_input_length,
         )?;
         let tokio_runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

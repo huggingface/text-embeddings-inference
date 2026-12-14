@@ -52,7 +52,7 @@ async fn check_health(port: u16, timeout: Duration) -> Result<()> {
 
 #[allow(dead_code)]
 pub async fn start_server(model_id: String, revision: Option<String>, dtype: DType) -> Result<()> {
-    start_server_with_ports(model_id, revision, dtype, 8090, 9000).await
+    start_server_with_ports(model_id, revision, dtype, 8090, 9000, None).await
 }
 
 pub async fn start_server_with_ports(
@@ -61,6 +61,7 @@ pub async fn start_server_with_ports(
     dtype: DType,
     port: u16,
     prometheus_port: u16,
+    max_input_length: Option<usize>,
 ) -> Result<()> {
     let server_task = tokio::spawn({
         run(
@@ -75,6 +76,7 @@ pub async fn start_server_with_ports(
             None,
             32,
             false,
+            max_input_length,
             None,
             None,
             None,

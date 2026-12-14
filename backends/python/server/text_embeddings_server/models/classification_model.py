@@ -2,7 +2,7 @@ import inspect
 import torch
 
 from pathlib import Path
-from typing import Type, List
+from typing import List, Optional, Type
 from transformers import AutoModelForSequenceClassification
 from opentelemetry import trace
 
@@ -20,6 +20,7 @@ class ClassificationModel(Model):
         dtype: torch.dtype,
         pool: str = "cls",
         trust_remote: bool = False,
+        max_input_length: Optional[int] = None,
     ):
         model = AutoModelForSequenceClassification.from_pretrained(
             model_path, trust_remote_code=trust_remote
@@ -27,16 +28,19 @@ class ClassificationModel(Model):
         model = model.to(dtype).to(device)
 
         self.hidden_size = model.config.hidden_size
-        position_offset = 0
-        model_type = model.config.model_type
-        if model_type in ["xlm-roberta", "camembert", "roberta"]:
-            position_offset = model.config.pad_token_id + 1
-        if hasattr(model.config, "max_seq_length"):
-            self.max_input_length = model.config.max_seq_length
+        if max_input_length is not None:
+            self.max_input_length = max_input_length
         else:
-            self.max_input_length = (
-                model.config.max_position_embeddings - position_offset
-            )
+            position_offset = 0
+            model_type = model.config.model_type
+            if model_type in ["xlm-roberta", "camembert", "roberta"]:
+                position_offset = model.config.pad_token_id + 1
+            if hasattr(model.config, "max_seq_length"):
+                self.max_input_length = model.config.max_seq_length
+            else:
+                self.max_input_length = (
+                    model.config.max_position_embeddings - position_offset
+                )
 
         self.has_position_ids = (
             inspect.signature(model.forward).parameters.get("position_ids", None)

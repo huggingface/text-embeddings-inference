@@ -39,7 +39,7 @@ def test_bert_model_selection(ipex, device_type, position, dtype, flash, expecte
         "use_ipex": lambda: ipex, "FLASH_ATTENTION": flash, "TRUST_REMOTE_CODE": False,
         "logger": SimpleNamespace(info=lambda *args: None),
         "FlashBert": "flash", "DefaultModel": "default",
-        "create_model": lambda model, *args: model,
+        "create_model": lambda model, *args, **kwargs: model,
     }
     exec(compile(ast.Module(body=[factory], type_ignores=[]), str(source), "exec"), namespace)
     assert namespace["get_model"](Path("unused"), dtype, "cls") == expected

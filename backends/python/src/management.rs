@@ -16,6 +16,7 @@ pub(crate) struct BackendProcess {
 }
 
 impl BackendProcess {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         model_path: String,
         dtype: String,
@@ -24,6 +25,7 @@ impl BackendProcess {
         otlp_service_name: String,
         otlp_protocol: OtlpProtocol,
         pool: Pool,
+        max_input_length: usize,
     ) -> Result<Self, BackendError> {
         // Get UDS path
         let uds = Path::new(uds_path);
@@ -65,6 +67,9 @@ impl BackendProcess {
 
         python_server_args.push("--otlp-protocol".to_owned());
         python_server_args.push(otlp_protocol.to_string());
+
+        python_server_args.push("--max-input-length".to_owned());
+        python_server_args.push(max_input_length.to_string());
 
         // Copy current process env
         let envs: Vec<(OsString, OsString)> = env::vars_os().collect();
@@ -116,7 +121,7 @@ impl BackendProcess {
                     err = err + "\n" + &line;
                 }
 
-                tracing::debug!("Python Backend complete standard error output:\n{err}");
+                tracing::error!("Python Backend complete standard error output:\n{err}");
 
                 if let Some(signal) = exit_status.signal() {
                     return Err(BackendError::Start(format!(

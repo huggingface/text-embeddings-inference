@@ -398,10 +398,13 @@ class FlashQwen3(Model):
         dtype: torch.dtype,
         pool: str = "cls",
         trust_remote: bool = False,
+        max_input_length: Optional[int] = None,
     ):
         config = Qwen3Config.from_pretrained(model_path)
 
-        if hasattr(config, "max_seq_length"):
+        if max_input_length is not None:
+            self.max_input_length = max_input_length
+        elif hasattr(config, "max_seq_length"):
             self.max_input_length = config.max_seq_length
         else:
             self.max_input_length = config.max_position_embeddings

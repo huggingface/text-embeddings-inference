@@ -31,7 +31,11 @@ def serve(
     otlp_service_name: str = "text-embeddings-inference.server",
     otlp_protocol: OtlpProtocol = OtlpProtocol.grpc,
     pool: str = "cls",
+    max_input_length: Optional[int] = None,
 ):
+    if max_input_length is not None and max_input_length < 1:
+        raise typer.BadParameter("--max-input-length must be at least 1")
+
     # Remove default handler
     logger.remove()
     logger.add(
@@ -58,7 +62,7 @@ def serve(
 
     # Downgrade enum into str for easier management later on
     dtype = None if dtype is None else dtype.value
-    server.serve(model_path, dtype, uds_path, pool)
+    server.serve(model_path, dtype, uds_path, pool, max_input_length)
 
 
 if __name__ == "__main__":

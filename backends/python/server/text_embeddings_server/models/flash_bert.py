@@ -2,7 +2,7 @@ import torch
 from pathlib import Path
 from torch import nn
 import torch.nn.functional as F
-from typing import Type, List, Union
+from typing import List, Optional, Type, Union
 from safetensors import safe_open
 from transformers.activations import ACT2FN
 from transformers.models.bert import BertConfig
@@ -325,10 +325,13 @@ class FlashBert(Model):
         dtype: torch.dtype,
         pool: str = "cls",
         trust_remote: bool = False,
+        max_input_length: Optional[int] = None,
     ):
         config = BertConfig.from_pretrained(model_path)
 
-        if hasattr(config, "max_seq_length"):
+        if max_input_length is not None:
+            self.max_input_length = max_input_length
+        elif hasattr(config, "max_seq_length"):
             self.max_input_length = config.max_seq_length
         else:
             self.max_input_length = config.max_position_embeddings

@@ -33,6 +33,7 @@ async fn test_rerank() -> Result<()> {
         DType::Float32,
         port,
         9001,
+        None,
     )
     .await?;
 

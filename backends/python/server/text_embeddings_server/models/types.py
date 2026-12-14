@@ -44,7 +44,7 @@ class PaddedBatch(Batch):
         cls, pb: embed_pb2.EmbedRequest, device: torch.device, max_input_length: int
     ) -> "PaddedBatch":
         if pb.max_length > max_input_length:
-            raise RuntimeError(f"input length exceeds model config's max_input_length")
+            raise RuntimeError("input length exceeds the maximum input length")
 
         batch_size = len(pb.cu_seq_lengths) - 1
         if device.type == "hpu":

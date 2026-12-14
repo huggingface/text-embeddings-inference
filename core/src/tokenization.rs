@@ -298,7 +298,7 @@ fn tokenize_input(
     let pre_prompt = prepare_pre_prompt(default_prompt, prompt_name, prompts)?;
 
     let input_chars = inputs.count_chars();
-    let limit = max_input_length * MAX_CHAR_MULTIPLIER;
+    let limit = max_input_length.saturating_mul(MAX_CHAR_MULTIPLIER);
     if input_chars > limit {
         match truncate_params.as_ref() {
             None => {

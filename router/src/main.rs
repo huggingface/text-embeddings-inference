@@ -81,6 +81,24 @@ struct Args {
     #[clap(default_value = "32", long, env)]
     max_client_batch_size: usize,
 
+    /// Override the maximum input length, in tokens, derived from the Sentence Transformers
+    /// or model configuration.
+    ///
+    /// Use when the model metadata understates the supported sequence length. The value is a
+    /// token count and includes special tokens.
+    ///
+    /// The effective limit is the smaller of this value and `--max-batch-tokens`. If this value
+    /// exceeds `--max-batch-tokens`, the server refuses to start when `--auto-truncate` is false.
+    /// When `--auto-truncate` is true, the server clamps the limit to `--max-batch-tokens`.
+    ///
+    /// Some backends still require `max_position_embeddings` or `max_trained_positions`.
+    /// Without one of these fields, they may fail to start.
+    ///
+    /// When using the Python backend, the router and `python-text-embeddings-server` must be
+    /// from the same release.
+    #[clap(long, env)]
+    max_input_length: Option<usize>,
+
     /// Control automatic truncation of inputs that exceed the model's maximum supported size.
     /// Defaults to `true` (truncation enabled). Set to `false` to disable truncation; when
     /// disabled and the model's maximum input length exceeds `--max-batch-tokens`, the server
@@ -272,6 +290,7 @@ async fn main() -> Result<()> {
         args.max_batch_requests,
         args.max_client_batch_size,
         args.auto_truncate,
+        args.max_input_length,
         args.default_prompt,
         args.default_prompt_name,
         args.dense_path,

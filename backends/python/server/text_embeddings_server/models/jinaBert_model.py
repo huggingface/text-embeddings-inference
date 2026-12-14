@@ -520,9 +520,12 @@ class FlashJinaBert(Model):
         dtype: torch.dtype,
         pool: str = "mean",
         trust_remote: bool = True,
+        max_input_length: Optional[int] = None,
     ):
         config = AutoConfig.from_pretrained(model_path, trust_remote_code=trust_remote)
-        if hasattr(config, "max_seq_length"):
+        if max_input_length is not None:
+            self.max_input_length = max_input_length
+        elif hasattr(config, "max_seq_length"):
             self.max_input_length = config.max_seq_length
         else:
             self.max_input_length = config.max_position_embeddings

@@ -49,6 +49,7 @@ async fn start_grpc_server(port: u16, prometheus_port: u16) -> Result<Channel> {
         None,
         None,
         None,
+        None,
         Some("127.0.0.1".to_string()),
         port,
         None,
