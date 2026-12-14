@@ -106,6 +106,8 @@ Options:
 
           Some backends still require `max_position_embeddings` or `max_trained_positions`. Without one of these fields, they may fail to start.
 
+          When using the Python backend, the router and `python-text-embeddings-server` must be from the same release.
+
           [env: MAX_INPUT_LENGTH=]
 
       --auto-truncate

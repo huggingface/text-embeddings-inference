@@ -93,6 +93,9 @@ struct Args {
     ///
     /// Some backends still require `max_position_embeddings` or `max_trained_positions`.
     /// Without one of these fields, they may fail to start.
+    ///
+    /// When using the Python backend, the router and `python-text-embeddings-server` must be
+    /// from the same release.
     #[clap(long, env)]
     max_input_length: Option<usize>,
 
