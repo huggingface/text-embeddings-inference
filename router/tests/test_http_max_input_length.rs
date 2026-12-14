@@ -8,13 +8,15 @@ use text_embeddings_backend::DType;
 #[tokio::test]
 #[cfg(feature = "http")]
 async fn test_max_input_length_override() -> Result<()> {
+    // `all-MiniLM-L6-v2` reports `max_seq_length: 256`, but the model supports 512
+    // positions, so the override raises the effective limit above the metadata.
     start_server_with_ports(
         "sentence-transformers/all-MiniLM-L6-v2".to_string(),
         None,
         DType::Float32,
         8092,
         9002,
-        Some(128),
+        Some(512),
     )
     .await?;
 
@@ -26,9 +28,27 @@ async fn test_max_input_length_override() -> Result<()> {
         .error_for_status()?
         .json::<serde_json::Value>()
         .await?;
-    assert_eq!(info["max_input_length"], 128);
+    assert_eq!(info["max_input_length"], 512);
 
-    let long_input = "word ".repeat(200);
+    // Longer than the derived 256-token limit, but within the override.
+    let raised_input = "word ".repeat(300);
+    let request = json!({
+        "inputs": raised_input,
+        "truncate": false,
+    });
+    let embeddings = client
+        .post("http://127.0.0.1:8092/embed")
+        .json(&request)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Vec<Vec<Score>>>()
+        .await?;
+    assert_eq!(embeddings.len(), 1);
+    assert_eq!(embeddings[0].len(), 384);
+
+    // Longer than the override.
+    let long_input = "word ".repeat(700);
     let request = json!({
         "inputs": long_input,
         "truncate": false,
