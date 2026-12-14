@@ -1179,7 +1179,7 @@ async fn openai_embed(
                     input,
                     truncate,
                     tokenizers::TruncationDirection::Right,
-                    None,
+                    req.prompt_name,
                     true,
                     req.dimensions,
                     permit,
@@ -1245,6 +1245,7 @@ async fn openai_embed(
                 compute_chars += input.count_chars();
 
                 let local_infer = infer.clone();
+                let prompt_name = req.prompt_name.clone();
 
                 let permit = local_infer
                     .try_acquire_permit()
@@ -1256,7 +1257,7 @@ async fn openai_embed(
                             input,
                             truncate,
                             tokenizers::TruncationDirection::Right,
-                            None,
+                            prompt_name,
                             true,
                             req.dimensions,
                             permit,

@@ -331,6 +331,11 @@ pub(crate) struct OpenAICompatRequest {
     pub encoding_format: EncodingFormat,
     #[schema(default = "null", example = "null", nullable = true)]
     pub dimensions: Option<usize>,
+    /// TEI extension: name of a prompt in the model's Sentence Transformers configuration.
+    /// Overrides the server default for every input. Token IDs are decoded to text
+    /// before the prompt is prepended and the result is tokenized again.
+    #[schema(example = "query", nullable = true)]
+    pub prompt_name: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]

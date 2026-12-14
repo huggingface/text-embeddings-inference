@@ -57,5 +57,25 @@ async fn test_mrl_embeddings() -> Result<()> {
         assert_eq!(embeddings, &embeddings_single[0]);
     }
 
+    // This model has no named prompts. Both OpenAI input paths must reject
+    // an unknown name just like /embed, rather than silently ignoring it.
+    for input in [json!("test"), json!(["first", "second"])] {
+        let native = client
+            .post("http://127.0.0.1:8090/embed")
+            .json(&json!({"inputs": input, "prompt_name": "missing"}))
+            .send()
+            .await?;
+        let compat = client
+            .post("http://127.0.0.1:8090/v1/embeddings")
+            .json(&json!({"input": input, "prompt_name": "missing"}))
+            .send()
+            .await?;
+        assert_eq!(native.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(compat.status(), native.status());
+        let native = native.json::<serde_json::Value>().await?;
+        let compat = compat.json::<serde_json::Value>().await?;
+        assert_eq!(compat["message"], native["error"]);
+    }
+
     Ok(())
 }

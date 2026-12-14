@@ -1460,6 +1460,12 @@
             "example": "null",
             "nullable": true
           },
+          "prompt_name": {
+            "type": "string",
+            "description": "TEI extension: name of a prompt in the model's Sentence Transformers configuration.\nOverrides the server default for every input. Token IDs are decoded to text\nbefore the prompt is prepended and the result is tokenized again.",
+            "example": "query",
+            "nullable": true
+          },
           "user": {
             "type": "string",
             "example": "null",

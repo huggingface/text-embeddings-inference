@@ -104,6 +104,13 @@ curl http://localhost:8080/v1/embeddings \
   }'
 ```
 
+If the model defines named prompts in `config_sentence_transformers.json`, pass
+`extra_body={"prompt_name": "query"}` to `client.embeddings.create` or add
+`"prompt_name": "query"` to the JSON request. This TEI extension overrides the server
+default for every input, just like `/embed`. Omit it to keep the default. An unknown
+name returns HTTP 422. For token IDs, TEI decodes the IDs, prepends the prompt to
+the text, and tokenizes the result again.
+
 ## Re-rankers and sequence classification
 
 TEI also supports re-ranker and classic sequence classification models.
