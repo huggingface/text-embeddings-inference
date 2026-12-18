@@ -1384,6 +1384,7 @@ pub async fn run(
     api_key: Option<String>,
 ) -> Result<(), anyhow::Error> {
     prom_builder.install()?;
+    crate::prometheus::register_metrics(&info.model_type);
     tracing::info!("Serving Prometheus metrics: 0.0.0.0:9000");
 
     // Liveness service

@@ -1722,6 +1722,7 @@ pub async fn run(
     };
     let prom_handle = recorder.handle();
     metrics::set_global_recorder(recorder).context("Failed to set global recorder")?;
+    crate::prometheus::register_metrics(&info.model_type);
 
     let cors_layer = cors_layer(cors_allow_origin);
 

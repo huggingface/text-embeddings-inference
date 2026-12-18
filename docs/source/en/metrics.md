@@ -39,8 +39,16 @@ For example, with the HTTP server running locally on port `8080`:
 curl 127.0.0.1:8080/metrics
 ```
 
-Metric series appear when they are first recorded. A fresh server can return an empty response before inference
-work begins. A `te_request_failure` series for a given `err` value only appears after that failure has happened.
+Every metric the model can record is registered when the server starts, so a fresh server already exports them:
+counters and `te_queue_size` at `0`, and histograms with no observations. Embedding models export the
+[embedding metrics](#embedding-metrics) and classification and reranking models the
+[prediction metrics](#prediction-metrics); all models export the others. `te_request_failure` is exported for every
+`err` value listed below from the start (`missing_values` only on the gRPC server). An idle server therefore reports
+zeros rather than missing series.
+
+> [!NOTE]
+> TEI v1.10.1 and earlier export a series only once it is first recorded, so a fresh server can return an empty
+> response, and a `te_request_failure` series only appears after that failure has happened.
 
 ### Serving metrics on a separate port
 
@@ -128,7 +136,7 @@ that don't increment `te_request_count`.
 ## Embedding metrics
 
 These metrics are recorded by the embedding routes: `/embed`, `/embed_all`, `/embed_sparse`, `/embeddings`,
-`/v1/embeddings` and `/similarity`, as well as their gRPC equivalents.
+`/v1/embeddings` and `/similarity`, as well as their gRPC equivalents. They are only exported by embedding models.
 
 | Metric | Type | Description |
 |--------|------|-------------|
@@ -145,7 +153,7 @@ Unlike the request metrics, the embedding metrics are recorded **per input**: a 
 ## Prediction metrics
 
 These metrics are recorded by the classification and reranking routes: `/predict` and `/rerank`, as well as their
-gRPC equivalents.
+gRPC equivalents. They are only exported by classification and reranking models.
 
 | Metric | Type | Description |
 |--------|------|-------------|
