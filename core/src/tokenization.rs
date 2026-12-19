@@ -398,6 +398,11 @@ fn encode_input(
     )?;
     let seq_len = encoding.len();
 
+    if seq_len == 0 {
+        return Err(TextEmbeddingsError::Empty(
+            "`inputs` produced no tokens after tokenization".to_string(),
+        ));
+    }
     if seq_len > max_input_length {
         return Err(TextEmbeddingsError::Validation(format!(
             "`inputs` must have less than {max_input_length} tokens. Given: {seq_len}"
@@ -551,6 +556,43 @@ mod tests {
     use hf_hub::api::sync::ApiBuilder;
     use tokenizers::models::wordlevel::WordLevel;
     use tokenizers::pre_tokenizers::whitespace::Whitespace;
+
+    #[test]
+    fn encode_rejects_inputs_that_tokenize_to_no_tokens() {
+        let model = WordLevel::builder()
+            .vocab([("query".to_string(), 0)].into_iter().collect())
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(Whitespace {}));
+        let prompts = HashMap::from([("search".to_string(), "query ".to_string())]);
+        let worker = Tokenization::new(1, tokenizer, 16, 0, None, Some(prompts));
+        let input = || EncodingInput::Single(" \t\n".to_string());
+
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (_, raw) = worker.tokenize(input(), true, None).await.unwrap();
+            assert!(raw.is_empty());
+
+            let result = worker
+                .encode(input(), false, TruncationDirection::Right, None)
+                .await;
+            assert!(
+                matches!(result, Err(TextEmbeddingsError::Empty(_))),
+                "{result:?}"
+            );
+
+            let prompted = worker
+                .encode(
+                    input(),
+                    false,
+                    TruncationDirection::Right,
+                    Some("search".into()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(prompted.input_ids, [0]);
+        });
+    }
 
     #[test]
     fn apply_limit_keeps_truncation_side() {
