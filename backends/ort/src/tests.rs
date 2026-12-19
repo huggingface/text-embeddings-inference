@@ -167,3 +167,49 @@ fn config_names_are_resolved_for_past_key_values() {
             if message.contains("`num_hidden_layers` or `n_layer` is required")
     ));
 }
+
+// The quantized export is a separate graph from the float32 one, and the backend looks for it
+// at the model root before the `onnx/` subdirectory, mirroring the downloader that fetched it.
+#[test]
+fn int8_serves_the_quantized_graph_from_the_root_or_onnx_directory() {
+    let model_path = std::env::temp_dir().join(format!("tei-ort-int8-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&model_path);
+    std::fs::create_dir_all(model_path.join("onnx")).unwrap();
+    std::fs::write(
+        model_path.join("config.json"),
+        r#"{"pad_token_id": 0, "hidden_size": 2, "num_hidden_layers": 1}"#,
+    )
+    .unwrap();
+    // Serving the float32 graph instead would change the embeddings, so the assertions below
+    // identify which graph the backend actually loaded.
+    std::fs::write(model_path.join("model.onnx"), POOLED_OUTPUT).unwrap();
+    std::fs::write(model_path.join("onnx").join("model_int8.onnx"), DUAL_OUTPUTS).unwrap();
+
+    let backend = match OrtBackend::new(
+        &model_path,
+        String::from("int8"),
+        ModelType::Embedding(Pool::Mean),
+    ) {
+        Ok(backend) => backend,
+        Err(error) => panic!("int8 should be served from onnx/model_int8.onnx: {error}"),
+    };
+    let mixed = backend.embed(batch(vec![1], vec![0, 2])).unwrap();
+    assert_pooled(&mixed, 1, &[9.0, 2.0]);
+    assert_raw(&mixed, 0, &[2.0, 3.0, 4.0]);
+
+    // A quantized graph at the model root takes precedence over the nested one.
+    std::fs::write(model_path.join("model_int8.onnx"), POOLED_OUTPUT).unwrap();
+    let backend = match OrtBackend::new(
+        &model_path,
+        String::from("int8"),
+        ModelType::Embedding(Pool::Mean),
+    ) {
+        Ok(backend) => backend,
+        Err(error) => panic!("int8 should be served from model_int8.onnx: {error}"),
+    };
+    let pooled = backend.embed(batch(vec![0, 1, 2], vec![])).unwrap();
+    assert_pooled(&pooled, 0, &[9.0, 3.0]);
+    assert_pooled(&pooled, 2, &[2.0, 1.0]);
+
+    std::fs::remove_dir_all(&model_path).unwrap();
+}
