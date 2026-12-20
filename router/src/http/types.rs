@@ -414,6 +414,22 @@ pub(crate) struct SimilarityRequest {
 pub(crate) struct SimilarityResponse(pub Vec<f32>);
 
 #[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum EmbedFormat {
+    Json,
+    Binary,
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct EmbedQuery {
+    /// Response format. Defaults to JSON. Binary returns contiguous little-endian
+    /// float32 values in input order, with no shape header.
+    #[param(inline)]
+    pub format: Option<EmbedFormat>,
+}
+
+#[derive(Deserialize, ToSchema)]
 pub(crate) struct EmbedRequest {
     pub inputs: Input,
 
@@ -456,6 +472,21 @@ fn default_normalize() -> bool {
 #[derive(Serialize, ToSchema)]
 #[schema(example = json!([[0.0, 1.0, 2.0]]))]
 pub(crate) struct EmbedResponse(pub Vec<Vec<f32>>);
+
+impl EmbedResponse {
+    pub(crate) fn to_le_bytes(&self) -> Vec<u8> {
+        let size = self
+            .0
+            .iter()
+            .map(|row| std::mem::size_of_val(row.as_slice()))
+            .sum();
+        let mut bytes = Vec::with_capacity(size);
+        for value in self.0.iter().flatten() {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+}
 
 #[derive(Deserialize, ToSchema)]
 pub(crate) struct EmbedSparseRequest {
@@ -619,6 +650,18 @@ pub(crate) struct VertexResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_embeddings_are_little_endian_in_row_order() {
+        let embeddings = EmbedResponse(vec![vec![1.0, -2.5], vec![0.0, -0.0]]);
+        assert_eq!(
+            embeddings.to_le_bytes(),
+            [
+                0, 0, 128, 63, 0, 0, 32, 192, // first row
+                0, 0, 0, 0, 0, 0, 0, 128, // second row
+            ]
+        );
+    }
 
     #[test]
     fn truncate_schema_does_not_claim_a_false_default() {

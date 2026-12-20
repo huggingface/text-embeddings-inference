@@ -1,13 +1,13 @@
 /// HTTP Server logic
 use crate::http::types::{
-    DecodeRequest, DecodeResponse, EmbedAllRequest, EmbedAllResponse, EmbedRequest, EmbedResponse,
-    EmbedSparseRequest, EmbedSparseResponse, Embedding, EncodingFormat, Input, InputIds, InputType,
-    OpenAICompatEmbedding, OpenAICompatErrorResponse, OpenAICompatRequest, OpenAICompatResponse,
-    OpenAICompatUsage, PredictInput, PredictRequest, PredictResponse, Prediction, Rank,
-    RerankRequest, RerankResponse, Sequence, SimilarityInput, SimilarityParameters,
-    SimilarityRequest, SimilarityResponse, SimpleToken, SparseValue, TokenizeInput,
-    TokenizeRequest, TokenizeResponse, TruncationDirection, VertexPrediction, VertexRequest,
-    VertexResponse,
+    DecodeRequest, DecodeResponse, EmbedAllRequest, EmbedAllResponse, EmbedFormat, EmbedQuery,
+    EmbedRequest, EmbedResponse, EmbedSparseRequest, EmbedSparseResponse, Embedding,
+    EncodingFormat, Input, InputIds, InputType, OpenAICompatEmbedding, OpenAICompatErrorResponse,
+    OpenAICompatRequest, OpenAICompatResponse, OpenAICompatUsage, PredictInput, PredictRequest,
+    PredictResponse, Prediction, Rank, RerankRequest, RerankResponse, Sequence, SimilarityInput,
+    SimilarityParameters, SimilarityRequest, SimilarityResponse, SimpleToken, SparseValue,
+    TokenizeInput, TokenizeRequest, TokenizeResponse, TruncationDirection, VertexPrediction,
+    VertexRequest, VertexResponse,
 };
 use crate::{
     logging, shutdown, ClassifierModel, EmbeddingModel, ErrorResponse, ErrorType, Info, ModelType,
@@ -15,9 +15,10 @@ use crate::{
 };
 use ::http::HeaderMap;
 use anyhow::Context;
-use axum::extract::{DefaultBodyLimit, Extension};
+use axum::extract::{DefaultBodyLimit, Extension, Query};
 use axum::http::HeaderValue;
 use axum::http::{Method, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{http, Json, Router};
 use axum_tracing_opentelemetry::middleware::OtelAxumLayer;
@@ -562,9 +563,14 @@ async fn similarity(
 post,
 tag = "Text Embeddings Inference",
 path = "/embed",
+operation_id = "embed",
+params(EmbedQuery),
 request_body = EmbedRequest,
 responses(
-(status = 200, description = "Embeddings", body = EmbedResponse),
+(status = 200, description = "Embeddings", content(
+    ("application/json" = EmbedResponse),
+    ("application/octet-stream" = [u8])
+)),
 (status = 424, description = "Embedding Error", body = ErrorResponse,
 example = json ! ({"error": "Inference failed", "error_type": "backend"})),
 (status = 429, description = "Model is overloaded", body = ErrorResponse,
@@ -577,6 +583,21 @@ example = json ! ({"error": "Batch is empty", "error_type": "empty"})),
 example = json ! ({"error": "Batch size error", "error_type": "validation"})),
 )
 )]
+async fn embed_http(
+    infer: Extension<Infer>,
+    info: Extension<Info>,
+    context: Extension<Option<opentelemetry::Context>>,
+    Query(query): Query<EmbedQuery>,
+    req: Json<EmbedRequest>,
+) -> Result<(HeaderMap, Response), (StatusCode, Json<ErrorResponse>)> {
+    let (headers, embeddings) = embed(infer, info, context, req).await?;
+    let response = match query.format {
+        Some(EmbedFormat::Binary) => embeddings.to_le_bytes().into_response(),
+        Some(EmbedFormat::Json) | None => embeddings.into_response(),
+    };
+    Ok((headers, response))
+}
+
 #[instrument(
     skip_all,
     fields(total_time, tokenization_time, queue_time, inference_time,)
@@ -1645,7 +1666,7 @@ pub async fn run(
     health,
     predict,
     rerank,
-    embed,
+    embed_http,
     embed_all,
     embed_sparse,
     openai_embed,
@@ -1763,7 +1784,7 @@ pub async fn run(
     let mut routes = Router::new()
         // Base routes
         .route("/info", get(get_model_info))
-        .route("/embed", post(embed))
+        .route("/embed", post(embed_http))
         .route("/embed_all", post(embed_all))
         .route("/embed_sparse", post(embed_sparse))
         .route("/predict", post(predict))
