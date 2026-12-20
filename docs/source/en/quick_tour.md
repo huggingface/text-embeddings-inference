@@ -45,7 +45,7 @@ We also recommend sharing a volume with the Docker container (`volume=$PWD/data`
 
 ## Inference
 
-Inference can be performed in 3 ways: using cURL, or via the `InferenceClient` or `OpenAI` Python SDKs.
+You can run inference with cURL, the `InferenceClient` or `OpenAI` Python SDKs, or a direct HTTP request.
 
 #### cURL
 
@@ -75,6 +75,27 @@ embedding = client.feature_extraction("What is deep learning?",
                                       model="http://localhost:8080/embed")
 print(len(embedding[0]))
 ```
+
+##### Binary embeddings
+
+By default, `POST /embed` returns JSON. Use `/embed?format=binary` to read dense embeddings directly into NumPy
+without parsing JSON. The response body contains one row per input, in input order, with no header or padding.
+Each value is a little-endian float32. For `N` inputs and `D` dimensions, the body is exactly `4 * N * D` bytes.
+
+```python
+import numpy as np
+import requests
+
+inputs = ["What is deep learning?", "What is a vector database?"]
+response = requests.post("http://localhost:8080/embed?format=binary", json={"inputs": inputs})
+response.raise_for_status()
+if response.headers["Content-Type"] != "application/octet-stream":
+    raise ValueError("Expected binary embeddings")
+
+embeddings = np.frombuffer(response.content, dtype="<f4").reshape(len(inputs), -1)
+```
+
+The inferred row width is the model's embedding dimension or the `dimensions` value supplied in the request.
 
 #### OpenAI
 To send requests to the [OpenAI Embeddings API](https://platform.openai.com/docs/api-reference/embeddings/create) exposed on Text Embeddings Inference (TEI) with the OpenAI Python SDK, you can install it as `pip install --upgrade openai`, and then run the following snippet:
