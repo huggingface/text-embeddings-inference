@@ -545,8 +545,8 @@ async fn similarity(
         dimensions: None,
     };
 
-    // Get embeddings
-    let (header_map, embed_response) = embed(infer, info, context, Json(embed_req)).await?;
+    // Cosine similarity accepts graph outputs regardless of their normalization.
+    let (header_map, embed_response) = embed_inner(infer, info, context, embed_req).await?;
     let embeddings = embed_response.0 .0;
 
     // Compute cosine
@@ -584,8 +584,20 @@ example = json ! ({"error": "Batch size error", "error_type": "validation"})),
 async fn embed(
     infer: Extension<Infer>,
     info: Extension<Info>,
-    Extension(context): Extension<Option<opentelemetry::Context>>,
+    context: Extension<Option<opentelemetry::Context>>,
     Json(req): Json<EmbedRequest>,
+) -> Result<(HeaderMap, Json<EmbedResponse>), (StatusCode, Json<ErrorResponse>)> {
+    infer
+        .validate_normalize(req.normalize)
+        .map_err(ErrorResponse::from)?;
+    embed_inner(infer, info, context, req).await
+}
+
+async fn embed_inner(
+    infer: Extension<Infer>,
+    info: Extension<Info>,
+    Extension(context): Extension<Option<opentelemetry::Context>>,
+    req: EmbedRequest,
 ) -> Result<(HeaderMap, Json<EmbedResponse>), (StatusCode, Json<ErrorResponse>)> {
     let span = tracing::Span::current();
     if let Some(context) = context {

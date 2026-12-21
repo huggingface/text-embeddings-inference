@@ -111,6 +111,7 @@ pub struct OrtBackend {
     past_key_values: Option<(usize, usize, usize)>,
 
     pool: Pool,
+    pool_from_tokens: bool,
 }
 
 impl OrtBackend {
@@ -213,11 +214,20 @@ impl OrtBackend {
             position_ids,
             past_key_values,
             pool,
+            pool_from_tokens: false,
         })
     }
 }
 
 impl OrtBackend {
+    /// Only bypass a sentence output when the caller has verified that pooling
+    /// and optional normalization are the entire sentence head.
+    pub fn use_token_pooling(&mut self) {
+        if self.supports_token_embeddings() && self.has_fixed_pooling() {
+            self.pool_from_tokens = true;
+        }
+    }
+
     fn prepare_inputs(
         &self,
         batch: &Batch,
@@ -448,6 +458,18 @@ impl Backend for OrtBackend {
             .any(|output| TOKEN_EMBEDDING_OUTPUTS.contains(&output.name.as_str()))
     }
 
+    fn has_fixed_pooling(&self) -> bool {
+        !self.pool_from_tokens
+            && self.config.model_type.as_deref() != Some("bidirectional_pplx_qwen3")
+            && self
+                .session
+                .lock()
+                .unwrap()
+                .outputs
+                .iter()
+                .any(|output| output.name == "sentence_embedding")
+    }
+
     fn embed(&self, batch: Batch) -> Result<Embeddings, BackendError> {
         let batch_size = batch.len();
         let max_length = batch.max_length as usize;
@@ -523,14 +545,28 @@ impl Backend for OrtBackend {
                     &batch,
                     &mut embeddings,
                 )?;
-            } else if let Some(output) = sentence_pooled {
+            } else if let Some(output) = sentence_pooled.filter(|_| !self.pool_from_tokens) {
                 insert_pooled_embeddings(
                     output.try_extract_array::<f32>().e()?,
                     &batch,
                     &mut embeddings,
                 )?;
             } else {
-                let mut outputs = token_embeddings()?.to_owned();
+                let values = token_embeddings()?;
+                if let Some(sentence) = sentence_pooled {
+                    let pooled = sentence.try_extract_array::<f32>().e()?;
+                    if !matches!(values.shape(), [b, s, d] if *b == batch_size && *s == max_length && Some(d) == pooled.shape().last())
+                    {
+                        return Err(BackendError::Inference(format!(
+                            "Cannot pool ONNX tokens {:?} into sentence embeddings {:?}",
+                            values.shape(),
+                            pooled.shape()
+                        )));
+                    }
+                }
+                // Borrow the token output when all rows need pooling.
+                let selected;
+                let mut outputs = values;
 
                 // Only use pooled_indices if at least one member of the batch ask for raw embeddings
                 let indices = if has_raw_requests {
@@ -538,7 +574,8 @@ impl Backend for OrtBackend {
                         batch.pooled_indices.iter().map(|v| *v as usize).collect();
 
                     // Select values in the batch
-                    outputs = outputs.select(Axis(0), &indices);
+                    selected = outputs.select(Axis(0), &indices);
+                    outputs = selected.view();
                     Some(indices)
                 } else {
                     None
@@ -643,8 +680,8 @@ impl Backend for OrtBackend {
                                 PaddingSide::Right => {
                                     let attention_mask =
                                         attention_mask.mapv(|x| x as f32).insert_axis(Axis(2));
-                                    outputs = outputs.mul(attention_mask);
                                     outputs
+                                        .mul(attention_mask)
                                         .sum_axis(Axis(1))
                                         .div(input_lengths.insert_axis(Axis(1)))
                                 }

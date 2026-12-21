@@ -83,6 +83,10 @@ impl TextEmbeddingsService {
 
         let compute_chars = request.inputs.chars().count();
         let truncation_direction = convert_truncation_direction(request.truncation_direction);
+        let normalize = request.normalize.unwrap_or(true);
+        self.infer
+            .validate_normalize(normalize)
+            .map_err(ErrorResponse::from)?;
         let response = self
             .infer
             .embed_pooled(
@@ -90,8 +94,7 @@ impl TextEmbeddingsService {
                 request.truncate,
                 truncation_direction,
                 request.prompt_name,
-                // In proto3, the default is false; default to true if normalize is not specified
-                request.normalize.unwrap_or(true),
+                normalize,
                 request.dimensions.map(|v| v as usize),
                 permit,
             )

@@ -46,6 +46,11 @@ pub trait Backend {
         true
     }
 
+    /// The model supplies a final sentence vector with opaque pooling and normalization.
+    fn has_fixed_pooling(&self) -> bool {
+        false
+    }
+
     fn embed(&self, batch: Batch) -> Result<Embeddings, BackendError>;
 
     fn predict(&self, batch: Batch) -> Result<Predictions, BackendError>;

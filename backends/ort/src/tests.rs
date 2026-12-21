@@ -31,6 +31,7 @@ fn backend(graph: &[u8], padding_side: PaddingSide, pool: Pool) -> OrtBackend {
         position_ids: false,
         past_key_values: None,
         pool,
+        pool_from_tokens: false,
     }
 }
 
@@ -80,8 +81,26 @@ fn sentence_and_token_outputs_serve_the_requested_rows() {
 }
 
 #[test]
+fn token_pooling_overrides_sentence_output_in_mixed_batches() {
+    for side in [PaddingSide::Left, PaddingSide::Right] {
+        for (pool, expected) in [(Pool::Cls, 4.0), (Pool::Mean, 4.5), (Pool::LastToken, 5.0)] {
+            let mut backend = backend(DUAL_OUTPUTS, side.clone(), pool);
+            assert!(backend.has_fixed_pooling());
+            backend.use_token_pooling();
+            assert!(!backend.has_fixed_pooling());
+            let mixed = backend.embed(batch(vec![1], vec![0, 2])).unwrap();
+            assert_pooled(&mixed, 1, &[expected, 1.0]);
+            assert_raw(&mixed, 0, &[2.0, 3.0, 4.0]);
+            assert_raw(&mixed, 2, &[2.0]);
+        }
+    }
+}
+
+#[test]
 fn sentence_only_output_cannot_serve_raw_embeddings() {
-    let backend = backend(POOLED_OUTPUT, PaddingSide::Right, Pool::Mean);
+    let mut backend = backend(POOLED_OUTPUT, PaddingSide::Right, Pool::Mean);
+    backend.use_token_pooling();
+    assert!(backend.has_fixed_pooling());
     assert!(!backend.supports_token_embeddings());
     let pooled = backend.embed(batch(vec![0, 1, 2], vec![])).unwrap();
     assert_pooled(&pooled, 0, &[9.0, 3.0]);
