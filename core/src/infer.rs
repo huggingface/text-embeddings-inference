@@ -483,6 +483,17 @@ impl Infer {
         Ok(response)
     }
 
+    pub fn validate_normalize(&self, normalize: bool) -> Result<(), TextEmbeddingsError> {
+        if !normalize && self.backend.has_fixed_pooling {
+            metrics::counter!("te_request_failure", "err" => "validation").increment(1);
+            return Err(TextEmbeddingsError::Validation(
+                "Cannot guarantee unnormalized embeddings from this ONNX sentence output. Use a token-level export or set `normalize` to true.".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
     #[instrument(skip(self))]
     pub fn is_classifier(&self) -> bool {
         matches!(self.backend.model_type, ModelType::Classifier)

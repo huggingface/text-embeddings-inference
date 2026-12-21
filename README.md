@@ -468,6 +468,21 @@ curl 127.0.0.1:8080/predict \
     -H 'Content-Type: application/json'
 ```
 
+### Pooling and normalization with ONNX
+
+For ONNX exports with both token embeddings and `sentence_embedding`, TEI can
+pool the tokens itself when `modules.json` describes a Transformer followed by
+Pooling and optionally Normalize, with one supported mode in
+`1_Pooling/config.json`. This lets `--pooling` override
+the model default and `/embed` return unnormalized vectors with `"normalize": false`.
+
+For sentence-only exports, additional projections such as Dense, an explicit
+`--dense-path`, or missing pipeline metadata, TEI keeps the graph's sentence
+output. In that case an
+explicit `--pooling` fails at startup and `"normalize": false` returns a
+validation error: TEI cannot undo operations inside the graph. Use a token-level
+export if you need to control these operations.
+
 ### Using SPLADE pooling
 
 You can choose to activate SPLADE pooling for Bert and Distilbert MaskedLM architectures:

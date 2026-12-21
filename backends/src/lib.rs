@@ -19,7 +19,7 @@ pub use text_embeddings_backend_core::{
 mod dtype;
 pub use crate::dtype::DType;
 
-#[cfg(feature = "candle")]
+#[cfg(any(feature = "candle", feature = "ort"))]
 use serde::Deserialize;
 
 #[cfg(feature = "candle")]
@@ -85,6 +85,7 @@ pub struct Backend {
     pub padded_model: bool,
     pub max_batch_size: Option<usize>,
     pub supports_token_embeddings: bool,
+    pub has_fixed_pooling: bool,
     pub model_type: ModelType,
 }
 
@@ -118,6 +119,7 @@ impl Backend {
         let padded_model = backend.is_padded();
         let max_batch_size = backend.max_batch_size();
         let supports_token_embeddings = backend.supports_token_embeddings();
+        let has_fixed_pooling = backend.has_fixed_pooling();
 
         let (health_sender, health_receiver) = watch::channel(false);
         let _backend_thread =
@@ -130,6 +132,7 @@ impl Backend {
             padded_model,
             max_batch_size,
             supports_token_embeddings,
+            has_fixed_pooling,
             model_type,
         })
     }
@@ -492,7 +495,16 @@ async fn init_backend(
 
         let backend = OrtBackend::new(&model_path, dtype.to_string(), model_type.clone());
         match backend {
-            Ok(b) => return Ok(Box::new(b)),
+            Ok(mut b) => {
+                if b.has_fixed_pooling()
+                    && b.supports_token_embeddings()
+                    && dense_path.is_none()
+                    && can_pool_tokens(&model_path, api_repo.as_deref()).await
+                {
+                    b.use_token_pooling();
+                }
+                return Ok(Box::new(b));
+            }
             Err(err) => {
                 tracing::error!("Could not start ORT backend: {err}");
                 backend_start_failed = true;
@@ -822,7 +834,7 @@ async fn download_onnx(api: Arc<ApiRepo>) -> Result<Vec<PathBuf>, ApiError> {
     }
 }
 
-#[cfg(feature = "candle")]
+#[cfg(any(feature = "candle", feature = "ort"))]
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 enum ModuleType {
     #[serde(rename = "sentence_transformers.models.Dense")]
@@ -840,7 +852,7 @@ enum ModuleType {
     Transformer,
 }
 
-#[cfg(feature = "candle")]
+#[cfg(any(feature = "candle", feature = "ort"))]
 #[derive(Debug, Clone, Deserialize)]
 struct ModuleConfig {
     #[allow(dead_code)]
@@ -850,6 +862,62 @@ struct ModuleConfig {
     path: String,
     #[serde(rename = "type")]
     module_type: ModuleType,
+}
+
+// Re-pooling token embeddings must not silently skip a Dense projection or
+// another transformation baked into the graph's sentence output.
+#[cfg(feature = "ort")]
+async fn can_pool_tokens(root: &std::path::Path, repo: Option<&ApiRepo>) -> bool {
+    async fn read(root: &std::path::Path, repo: Option<&ApiRepo>, name: &str) -> Option<String> {
+        let path = match repo {
+            Some(repo) => repo.get(name).await.ok()?,
+            None => root.join(name),
+        };
+        std::fs::read_to_string(path).ok()
+    }
+
+    let Some(content) = read(root, repo, "modules.json").await else {
+        return false;
+    };
+    if !simple_sentence_head(&content) {
+        return false;
+    }
+    read(root, repo, "1_Pooling/config.json")
+        .await
+        .is_some_and(|config| single_pooling_mode(&config))
+}
+
+#[cfg(feature = "ort")]
+fn simple_sentence_head(content: &str) -> bool {
+    let Ok(modules) = serde_json::from_str::<Vec<ModuleConfig>>(content) else {
+        return false;
+    };
+    use ModuleType::{Normalize, Pooling, Transformer};
+    let types: Vec<_> = modules.iter().map(|module| &module.module_type).collect();
+    matches!(
+        types.as_slice(),
+        [Transformer, Pooling] | [Transformer, Pooling, Normalize]
+    ) && modules[1].path == "1_Pooling"
+}
+
+// Sentence Transformers can concatenate several pooling modes. TEI applies just one.
+#[cfg(feature = "ort")]
+fn single_pooling_mode(content: &str) -> bool {
+    let Ok(config) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(content)
+    else {
+        return false;
+    };
+    let mut modes = config
+        .iter()
+        .filter(|(key, value)| key.starts_with("pooling_mode_") && value.as_bool() == Some(true));
+    match (modes.next(), modes.next(), config.get("pooling_mode")) {
+        (Some((key, _)), None, None) => matches!(
+            key.as_str(),
+            "pooling_mode_cls_token" | "pooling_mode_mean_tokens" | "pooling_mode_lasttoken"
+        ),
+        (None, None, Some(mode)) => matches!(mode.as_str(), Some("cls" | "mean" | "lasttoken")),
+        _ => false,
+    }
 }
 
 #[cfg(feature = "candle")]
@@ -983,7 +1051,7 @@ mod tests {
     use std::sync::mpsc as std_mpsc;
     use tokio::sync::mpsc::UnboundedSender;
 
-    #[cfg(feature = "candle")]
+    #[cfg(any(feature = "candle", feature = "ort"))]
     #[test]
     fn sentence_transformers_module_names_are_compatible() {
         for (names, expected) in [
@@ -1028,13 +1096,45 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "candle")]
+    #[cfg(any(feature = "candle", feature = "ort"))]
     #[test]
     fn unsupported_sentence_transformers_modules_are_rejected() {
         let module = serde_json::json!({
             "idx": 2, "name": "2", "path": "2_Unknown", "type": "sentence_transformers.models.Unknown"
         });
         assert!(serde_json::from_value::<ModuleConfig>(module).is_err());
+    }
+
+    #[cfg(feature = "ort")]
+    #[test]
+    fn only_repool_plain_sentence_transformers_exports() {
+        let pipeline = |names: &[&str]| {
+            let modules: Vec<_> = names
+                .iter()
+                .enumerate()
+                .map(|(idx, name)| {
+                    serde_json::json!({
+                        "idx": idx, "name": idx.to_string(), "path": format!("{idx}_{name}"),
+                        "type": format!("sentence_transformers.models.{name}"),
+                    })
+                })
+                .collect();
+            simple_sentence_head(&serde_json::to_string(&modules).unwrap())
+        };
+        assert!(pipeline(&["Transformer", "Pooling"]));
+        assert!(pipeline(&["Transformer", "Pooling", "Normalize"]));
+        assert!(!pipeline(&["Transformer", "Pooling", "Dense", "Normalize"]));
+        assert!(!pipeline(&["Transformer", "Pooling", "Custom"]));
+        assert!(!simple_sentence_head("[]"));
+        assert!(single_pooling_mode(r#"{"pooling_mode":"lasttoken"}"#));
+        assert!(single_pooling_mode(
+            r#"{"pooling_mode_cls_token":false,"pooling_mode_mean_tokens":true}"#
+        ));
+        assert!(!single_pooling_mode(
+            r#"{"pooling_mode_cls_token":true,"pooling_mode_mean_tokens":true}"#
+        ));
+        assert!(!single_pooling_mode(r#"{"pooling_mode":"max"}"#));
+        assert!(!single_pooling_mode("{}"));
     }
 
     /// Backend that blocks in `embed` and `predict` until the `release` channel is closed
@@ -1069,6 +1169,7 @@ mod tests {
         let (backend_sender, backend_receiver) = mpsc::channel(8);
         let (health_sender, health_receiver) = watch::channel(true);
         let supports_token_embeddings = backend.supports_token_embeddings();
+        let has_fixed_pooling = backend.has_fixed_pooling();
         Backend {
             backend_sender,
             health_receiver,
@@ -1080,6 +1181,7 @@ mod tests {
             padded_model: false,
             max_batch_size: None,
             supports_token_embeddings,
+            has_fixed_pooling,
             model_type: ModelType::Embedding(Pool::Cls),
         }
     }

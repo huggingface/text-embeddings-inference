@@ -122,6 +122,7 @@ pub async fn run(
     let multi_label = config.problem_type.as_deref() == Some("multi_label_classification");
 
     // Set model type from config
+    let pooling_override = pooling.is_some();
     let backend_model_type = get_backend_model_type(&config, &model_root, pooling)?;
 
     // Info model type
@@ -300,6 +301,15 @@ pub async fn run(
     )
     .await
     .context("Could not create backend")?;
+    if pooling_override
+        && backend.has_fixed_pooling
+        && matches!(
+            backend.model_type,
+            text_embeddings_backend::ModelType::Embedding(_)
+        )
+    {
+        return Err(anyhow!("Cannot override `--pooling` for this ONNX sentence output. Use a token-level export or omit `--pooling`."));
+    }
     backend
         .health()
         .await
