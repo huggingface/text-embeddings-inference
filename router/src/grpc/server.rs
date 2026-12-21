@@ -907,7 +907,7 @@ impl grpc::rerank_server::Rerank for TextEmbeddingsService {
             ModelType::Embedding(_) => {
                 let counter = metrics::counter!("te_request_failure", "err" => "model_type");
                 counter.increment(1);
-                let message = "model is not a classifier model".to_string();
+                let message = "model is not a re-ranker model".to_string();
                 tracing::error!("{message}");
                 Err(Status::new(Code::FailedPrecondition, message))
             }
@@ -1085,7 +1085,7 @@ impl grpc::rerank_server::Rerank for TextEmbeddingsService {
             ModelType::Embedding(_) => {
                 let counter = metrics::counter!("te_request_failure", "err" => "model_type");
                 counter.increment(1);
-                let message = "model is not a classifier model".to_string();
+                let message = "model is not a re-ranker model".to_string();
                 tracing::error!("{message}");
                 Err(Status::new(Code::FailedPrecondition, message))
             }

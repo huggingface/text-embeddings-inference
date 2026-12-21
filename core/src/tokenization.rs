@@ -303,7 +303,7 @@ fn tokenize_input(
         match truncate_params.as_ref() {
             None => {
                 return Err(TextEmbeddingsError::Validation(format!(
-                    "`inputs` must have less than {limit} characters. Given: {input_chars}"
+                    "`inputs` must have at most {limit} characters. Given: {input_chars}"
                 )));
             }
             Some(truncate_params) => inputs.apply_limit(limit, truncate_params.direction),
@@ -400,7 +400,7 @@ fn encode_input(
 
     if seq_len > max_input_length {
         return Err(TextEmbeddingsError::Validation(format!(
-            "`inputs` must have less than {max_input_length} tokens. Given: {seq_len}"
+            "`inputs` must have at most {max_input_length} tokens. Given: {seq_len}"
         )));
     }
     let histogram = metrics::histogram!("te_request_input_length");
@@ -612,6 +612,51 @@ mod tests {
         assert_eq!(
             encode(TruncationDirection::Left, &mut tokenizer),
             vec![1; 4]
+        );
+    }
+
+    #[test]
+    fn input_length_limits_are_inclusive() {
+        let vocab = [("a".to_string(), 0), ("[UNK]".to_string(), 1)];
+        let model = WordLevel::builder()
+            .vocab(vocab.into_iter().collect())
+            .unk_token("[UNK]".to_string())
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(Whitespace {}));
+
+        let max_input_length = 4;
+        let mut encode = |text: String| {
+            encode_input(
+                text.into(),
+                false,
+                TruncationDirection::Right,
+                max_input_length,
+                0,
+                None,
+                None,
+                None,
+                &mut tokenizer,
+            )
+        };
+
+        let encoding = encode("a a a a".to_string()).unwrap();
+        assert_eq!(encoding.input_ids, vec![0; 4]);
+
+        let err = encode("a a a a a".to_string()).unwrap_err();
+        assert!(err.to_string().contains("at most 4 tokens"), "{err}");
+
+        // A single long word is one token, so only the character limit applies
+        let limit = max_input_length * MAX_CHAR_MULTIPLIER;
+        let encoding = encode("a".repeat(limit)).unwrap();
+        assert_eq!(encoding.input_ids, vec![1]);
+
+        let err = encode("a".repeat(limit + 1)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("at most {limit} characters")),
+            "{err}"
         );
     }
 
