@@ -95,10 +95,11 @@ pub fn get_inv_freqs(
                 let inv_freq_len = inv_freq.len();
                 return Tensor::from_vec(inv_freq, (1, inv_freq_len), device);
             }
-            RopeScaling::Ntk {
-                rope_type: _,
-                factor,
-            } => {
+            RopeScaling::Ntk { rope_type, factor } => {
+                // Linear and NTK scaling share the same fields in legacy configs.
+                if rope_type == "linear" {
+                    return get_inv_freqs_inner(dim, base, device)? / *factor as f64;
+                }
                 let inv_freqs = get_inv_freqs_inner(dim, base * factor, device)?;
                 let s = factor.powf(2.0 / dim as f32) as f64;
                 return inv_freqs / s;
@@ -144,6 +145,20 @@ pub fn apply_rotary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linear_rope_scaling_divides_all_frequencies_by_factor() -> Result<()> {
+        for config in [
+            r#"{"type": "linear", "factor": 4.0}"#,
+            r#"{"rope_type": "linear", "factor": 4.0}"#,
+        ] {
+            let scaling: RopeScaling = serde_json::from_str(config).unwrap();
+            // With dim 4 and base 16 the unscaled frequencies are 1 and 1/4.
+            let freqs = get_inv_freqs(4, 16.0, &Device::Cpu, Some(&scaling))?;
+            assert_eq!(freqs.to_vec2::<f32>()?, [[0.25, 0.0625]], "{config}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn linear_rope_parameters_match_ntk_rope_scaling() -> Result<()> {
