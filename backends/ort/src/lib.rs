@@ -184,7 +184,7 @@ impl OrtBackend {
             match input.name.as_str() {
                 "token_type_ids" | "input_type" => {
                     token_type_ids = true;
-                    token_type_ids_key = String::from("token_type_ids");
+                    token_type_ids_key = input.name.clone();
                 }
                 "position_ids" => {
                     position_ids = true;
