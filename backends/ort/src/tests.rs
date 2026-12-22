@@ -61,6 +61,39 @@ fn assert_pooled(embeddings: &Embeddings, row: usize, expected: &[f32]) {
     assert_eq!(actual, expected);
 }
 
+// These graphs return the padded segment IDs as both sentence embeddings and logits.
+// Load them from disk so the constructor discovers the input name from the graph.
+fn check_token_type_input(name: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    let load = |kind| OrtBackend::new(&path, "float32".into(), kind).unwrap();
+    let make_batch = || Batch {
+        token_type_ids: vec![0, 1, 1, 0, 1, 0],
+        ..batch(vec![0, 1, 2], vec![])
+    };
+
+    let embeddings = load(ModelType::Embedding(Pool::Mean))
+        .embed(make_batch())
+        .unwrap();
+    let predictions = load(ModelType::Classifier).predict(make_batch()).unwrap();
+    let expected = [[0.0, 1.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]];
+    for (row, ids) in expected.iter().enumerate() {
+        assert_pooled(&embeddings, row, ids);
+        assert_eq!(&predictions[&row], ids);
+    }
+}
+
+#[test]
+fn token_type_ids_input() {
+    check_token_type_input("token_type_ids");
+}
+
+#[test]
+fn input_type_alias() {
+    check_token_type_input("input_type");
+}
+
 #[test]
 fn sentence_and_token_outputs_serve_the_requested_rows() {
     for padding_side in [PaddingSide::Left, PaddingSide::Right] {
