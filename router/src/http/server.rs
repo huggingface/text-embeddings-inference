@@ -551,10 +551,23 @@ async fn similarity(
 
     // Compute cosine
     let distances = (1..batch_size)
-        .map(|i| 1.0 - f32::cosine(&embeddings[0], &embeddings[i]).unwrap() as f32)
+        .map(|i| cosine_similarity(&embeddings[0], &embeddings[i]))
         .collect();
 
     Ok((header_map, Json(SimilarityResponse(distances))))
+}
+
+/// Cosine similarity of two embeddings, or zero if one of them is all zeros
+///
+/// NOTE: not `f32::cosine`, since `simsimd` normalizes with the reciprocal square root estimate of
+/// the CPU, which on Arm is off by up to about 0.3% for each of the two norms
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    let dot = |x, y| f32::dot(x, y).unwrap();
+    let norms = (dot(a, a) * dot(b, b)).sqrt();
+    if norms == 0.0 {
+        return 0.0;
+    }
+    (dot(a, b) / norms) as f32
 }
 
 /// Get Embeddings. Returns a 424 status code if the model is not an embedding model.
@@ -2026,9 +2039,27 @@ impl From<serde_json::Error> for ErrorResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::{cors_layer, normalize_root_path};
+    use super::{cors_layer, cosine_similarity, normalize_root_path};
     use axum::routing::post;
     use axum::Router;
+
+    #[test]
+    fn cosine_similarity_matches_the_exact_value() {
+        let dot = |x: &[f32], y: &[f32]| -> f64 {
+            let products = x.iter().zip(y).map(|(&x, &y)| f64::from(x) * f64::from(y));
+            products.sum()
+        };
+        let a: Vec<f32> = (0..384).map(|i| (i as f32).sin()).collect();
+        // The error of an estimated reciprocal square root depends on the norm
+        for scale in [0.1, 0.3, 0.5, 0.7, 1.0, 1.7, 3.0, 9.0] {
+            let b: Vec<f32> = (0..384).map(|i| scale * (i as f32 + 0.5).sin()).collect();
+            let expected = dot(&a, &b) / (dot(&a, &a) * dot(&b, &b)).sqrt();
+            let actual = f64::from(cosine_similarity(&a, &b));
+            assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+            assert_eq!(cosine_similarity(&b, &b), 1.0);
+        }
+        assert_eq!(cosine_similarity(&a, &[0.0; 384]), 0.0);
+    }
 
     #[test]
     fn normalize_root_path_ignores_empty_and_root() {
