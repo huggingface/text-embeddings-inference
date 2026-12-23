@@ -6,6 +6,7 @@ use crate::models::{AttentionType, Model, RopeParametersByAttention};
 use candle::{DType, Device, IndexOp, Module, Result, Tensor, D};
 use candle_nn::{Embedding, VarBuilder};
 use serde::Deserialize;
+use std::collections::HashMap;
 use text_embeddings_backend_core::{Batch, ModelType, Pool};
 
 // https://github.com/huggingface/transformers/blob/main/src/transformers/models/modernbert/configuration_modernbert.py
@@ -47,7 +48,7 @@ pub struct ModernBertConfig {
     pub sparse_prediction: Option<bool>,
     pub sparse_pred_ignore_index: Option<i64>,
     pub reference_compile: Option<bool>,
-    pub num_labels: Option<usize>,
+    pub id2label: Option<HashMap<String, String>>,
 }
 
 impl ModernBertConfig {
@@ -474,6 +475,11 @@ pub struct ModernBertClassificationHead {
 
 impl ModernBertClassificationHead {
     pub(crate) fn load(vb: VarBuilder, config: &ModernBertConfig) -> Result<Self> {
+        let n_classes = match &config.id2label {
+            None => candle::bail!("`id2label` must be set for classifier models"),
+            Some(id2label) => id2label.len(),
+        };
+
         let dense_weight = vb
             .pp("head.dense")
             .get((config.hidden_size, config.hidden_size), "weight")?;
@@ -489,13 +495,10 @@ impl ModernBertClassificationHead {
             config.norm_eps as f32,
         )?;
 
-        let classifier_weight = vb.pp("classifier").get(
-            (config.num_labels.unwrap_or(1), config.hidden_size),
-            "weight",
-        )?;
-        let classifier_bias = vb
+        let classifier_weight = vb
             .pp("classifier")
-            .get(config.num_labels.unwrap_or(1), "bias")?;
+            .get((n_classes, config.hidden_size), "weight")?;
+        let classifier_bias = vb.pp("classifier").get(n_classes, "bias")?;
         let classifier = Linear::new(classifier_weight, Some(classifier_bias), None);
 
         Ok(Self {
@@ -926,7 +929,7 @@ mod tests {
             sparse_prediction: None,
             sparse_pred_ignore_index: None,
             reference_compile: None,
-            num_labels: None,
+            id2label: None,
         }
     }
 
@@ -968,6 +971,62 @@ mod tests {
             config.rotary_inv_freqs(&device, true)?.to_vec2::<f32>()?,
             legacy_local
         );
+        Ok(())
+    }
+
+    // Transformers saves `id2label` but not `num_labels` in the `config.json`
+    #[test]
+    fn modernbert_classifier_has_one_output_per_label() -> Result<()> {
+        let config: ModernBertConfig = serde_json::from_str(
+            r#"{
+                "vocab_size": 1, "hidden_size": 2, "intermediate_size": 2, "num_hidden_layers": 1,
+                "num_attention_heads": 1, "hidden_activation": "gelu", "max_position_embeddings": 2,
+                "initializer_range": 0.02, "initializer_cutoff_factor": 2.0, "norm_eps": 1e-05,
+                "norm_bias": false, "pad_token_id": 0, "eos_token_id": 0, "bos_token_id": 0,
+                "cls_token_id": 0, "sep_token_id": 0, "attention_bias": false,
+                "attention_dropout": 0.0, "local_attention": 128, "classifier_activation": "relu",
+                "id2label": {"0": "negative", "1": "neutral", "2": "positive"}
+            }"#,
+        )
+        .unwrap();
+
+        let device = &Device::Cpu;
+        let vb = VarBuilder::from_tensors(
+            HashMap::from([
+                (
+                    "head.dense.weight".to_string(),
+                    Tensor::eye(2, DType::F32, device)?,
+                ),
+                (
+                    "head.norm.weight".to_string(),
+                    Tensor::ones(2, DType::F32, device)?,
+                ),
+                (
+                    "classifier.weight".to_string(),
+                    Tensor::from_slice(&[1f32, 0., 0., 1., 1., 1.], (3, 2), device)?,
+                ),
+                (
+                    "classifier.bias".to_string(),
+                    Tensor::from_slice(&[0f32, 0., 5.], 3, device)?,
+                ),
+            ]),
+            DType::F32,
+            device,
+        );
+        let classifier = ModernBertClassificationHead::load(vb, &config)?;
+
+        // The layer norm maps `[1, 3]` to `[-1, 1]`
+        let hidden_states = Tensor::from_slice(&[1f32, 3., 3., 1.], (2, 2), device)?;
+        let scores = classifier.forward(&hidden_states)?.to_vec2::<f32>()?;
+
+        let expected = [[-1f32, 1., 5.], [1., -1., 5.]];
+        assert_eq!(scores.len(), expected.len());
+        for (scores, expected) in scores.iter().zip(expected) {
+            assert_eq!(scores.len(), expected.len());
+            for (score, expected) in scores.iter().zip(expected) {
+                assert!((score - expected).abs() < 1e-4, "{score} != {expected}");
+            }
+        }
         Ok(())
     }
 
