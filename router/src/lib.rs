@@ -414,11 +414,10 @@ pub async fn run(
 
     #[cfg(feature = "grpc")]
     {
-        // cors_allow_origin, payload_limit and root_path are not used for gRPC servers
+        // cors_allow_origin and root_path are not used for gRPC servers
         let _ = cors_allow_origin;
-        let _ = payload_limit;
         let _ = root_path;
-        grpc::server::run(infer, info, addr, prom_builder, api_key).await
+        grpc::server::run(infer, info, addr, prom_builder, payload_limit, api_key).await
     }
 }
 

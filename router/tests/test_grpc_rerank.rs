@@ -1,6 +1,7 @@
 #![cfg(feature = "grpc")]
 
 use anyhow::Result;
+use prost::Message;
 use std::time::Duration;
 use text_embeddings_backend::{DType, OtlpProtocol};
 use text_embeddings_router::run;
@@ -8,6 +9,17 @@ use tonic::codec::ProstCodec;
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
+
+// Subset of the `tei.v1` messages used by `Rerank`
+#[derive(Clone, PartialEq, prost::Message)]
+struct RerankRequest {
+    #[prost(string, tag = "1")]
+    query: String,
+    #[prost(string, repeated, tag = "2")]
+    texts: Vec<String>,
+    #[prost(bool, tag = "3")]
+    truncate: bool,
+}
 
 // Subset of the `tei.v1` messages used by `Rerank/RerankStream`
 #[derive(Clone, PartialEq, prost::Message)]
@@ -32,7 +44,11 @@ struct RerankResponse {
     ranks: Vec<Rank>,
 }
 
-async fn start_grpc_server(port: u16, prometheus_port: u16) -> Result<Channel> {
+async fn start_grpc_server(
+    port: u16,
+    prometheus_port: u16,
+    payload_limit: usize,
+) -> Result<Channel> {
     let server_task = tokio::spawn(run(
         "cross-encoder/ms-marco-MiniLM-L2-v2".to_string(),
         Some("1b5cd67b15209f24824c50370e0397743aa9b787".to_string()),
@@ -54,7 +70,7 @@ async fn start_grpc_server(port: u16, prometheus_port: u16) -> Result<Channel> {
         None,
         None,
         None,
-        2_000_000,
+        payload_limit,
         None,
         None,
         "text-embeddings-inference.server".to_owned(),
@@ -80,6 +96,23 @@ async fn start_grpc_server(port: u16, prometheus_port: u16) -> Result<Channel> {
     }
 }
 
+async fn rerank(channel: Channel, request: RerankRequest) -> Result<RerankResponse, Status> {
+    let mut client = tonic::client::Grpc::new(channel);
+    client
+        .ready()
+        .await
+        .map_err(|err| Status::unknown(err.to_string()))?;
+    let codec: ProstCodec<RerankRequest, RerankResponse> = ProstCodec::default();
+    let response = client
+        .unary(
+            Request::new(request),
+            PathAndQuery::from_static("/tei.v1.Rerank/Rerank"),
+            codec,
+        )
+        .await?;
+    Ok(response.into_inner())
+}
+
 async fn rerank_stream(
     channel: Channel,
     requests: Vec<RerankStreamRequest>,
@@ -102,8 +135,9 @@ async fn rerank_stream(
 
 #[tokio::test]
 #[serial_test::serial]
-async fn test_rerank_stream() -> Result<()> {
-    let channel = start_grpc_server(8093, 9003).await?;
+async fn test_grpc_rerank() -> Result<()> {
+    const PAYLOAD_LIMIT: usize = 200_000;
+    let channel = start_grpc_server(8093, 9003, PAYLOAD_LIMIT).await?;
 
     let query = "What is deep learning?".to_string();
     let requests = [
@@ -144,9 +178,9 @@ async fn test_rerank_stream() -> Result<()> {
     let response = tokio::time::timeout(
         Duration::from_secs(30),
         rerank_stream(
-            channel,
+            channel.clone(),
             vec![RerankStreamRequest {
-                query,
+                query: query.clone(),
                 text: "Deep learning uses neural networks.".to_string(),
             }],
         ),
@@ -156,6 +190,56 @@ async fn test_rerank_stream() -> Result<()> {
     assert_eq!(response.ranks.len(), 1);
     assert_eq!(response.ranks[0].index, 0);
     assert!(response.ranks[0].score.is_finite());
+
+    // A request larger than `--payload-limit` (but well below tonic's 4 MB default) must be
+    // rejected at the transport level.
+    let oversized_request = RerankRequest {
+        query: query.clone(),
+        texts: vec!["Deep learning uses neural networks. ".repeat(10_000)],
+        truncate: true,
+    };
+    let encoded_len = oversized_request.encoded_len();
+    assert!(encoded_len > PAYLOAD_LIMIT);
+    assert!(encoded_len < 4 * 1024 * 1024);
+
+    let status = tokio::time::timeout(
+        Duration::from_secs(30),
+        rerank(channel.clone(), oversized_request),
+    )
+    .await
+    .expect("`Rerank` did not respond")
+    .unwrap_err();
+    assert_eq!(status.code(), Code::OutOfRange);
+    assert_eq!(
+        status.message(),
+        format!(
+            "Error, message length too large: found {encoded_len} bytes, the limit is: {PAYLOAD_LIMIT} bytes"
+        )
+    );
+
+    // The server must remain able to serve requests within the payload limit.
+    let response = tokio::time::timeout(
+        Duration::from_secs(30),
+        rerank(
+            channel,
+            RerankRequest {
+                query,
+                texts: vec![
+                    "Deep learning is a subset of machine learning that uses neural networks."
+                        .to_string(),
+                    "A kitten plays with yarn in the garden.".to_string(),
+                ],
+                truncate: false,
+            },
+        ),
+    )
+    .await
+    .expect("`Rerank` did not respond after an oversized request")?;
+
+    assert_eq!(response.ranks.len(), 2);
+    assert_eq!(response.ranks[0].index, 0);
+    assert_eq!(response.ranks[1].index, 1);
+    assert!(response.ranks[0].score > response.ranks[1].score);
 
     Ok(())
 }

@@ -24,6 +24,7 @@ use tokio_stream::StreamExt;
 use tonic::codegen::http::HeaderMap;
 use tonic::metadata::MetadataMap;
 use tonic::server::NamedService;
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Server;
 use tonic::{Code, Extensions, Request, Response, Status, Streaming};
 use tonic_health::ServingStatus;
@@ -1381,6 +1382,7 @@ pub async fn run(
     info: Info,
     addr: SocketAddr,
     prom_builder: PrometheusBuilder,
+    payload_limit: usize,
     api_key: Option<String>,
 ) -> Result<(), anyhow::Error> {
     prom_builder.install()?;
@@ -1496,24 +1498,44 @@ pub async fn run(
         Server::builder()
             .add_service(health_service)
             .add_service(reflection_service)
-            .add_service(grpc::InfoServer::with_interceptor(service.clone(), auth))
-            .add_service(grpc::TokenizeServer::with_interceptor(
-                service.clone(),
+            .add_service(InterceptedService::new(
+                grpc::InfoServer::new(service.clone()).max_decoding_message_size(payload_limit),
                 auth,
             ))
-            .add_service(grpc::EmbedServer::with_interceptor(service.clone(), auth))
-            .add_service(grpc::PredictServer::with_interceptor(service.clone(), auth))
-            .add_service(grpc::RerankServer::with_interceptor(service, auth))
+            .add_service(InterceptedService::new(
+                grpc::TokenizeServer::new(service.clone()).max_decoding_message_size(payload_limit),
+                auth,
+            ))
+            .add_service(InterceptedService::new(
+                grpc::EmbedServer::new(service.clone()).max_decoding_message_size(payload_limit),
+                auth,
+            ))
+            .add_service(InterceptedService::new(
+                grpc::PredictServer::new(service.clone()).max_decoding_message_size(payload_limit),
+                auth,
+            ))
+            .add_service(InterceptedService::new(
+                grpc::RerankServer::new(service).max_decoding_message_size(payload_limit),
+                auth,
+            ))
             .serve_with_shutdown(addr, shutdown::shutdown_signal())
     } else {
         Server::builder()
             .add_service(health_service)
             .add_service(reflection_service)
-            .add_service(grpc::InfoServer::new(service.clone()))
-            .add_service(grpc::TokenizeServer::new(service.clone()))
-            .add_service(grpc::EmbedServer::new(service.clone()))
-            .add_service(grpc::PredictServer::new(service.clone()))
-            .add_service(grpc::RerankServer::new(service))
+            .add_service(
+                grpc::InfoServer::new(service.clone()).max_decoding_message_size(payload_limit),
+            )
+            .add_service(
+                grpc::TokenizeServer::new(service.clone()).max_decoding_message_size(payload_limit),
+            )
+            .add_service(
+                grpc::EmbedServer::new(service.clone()).max_decoding_message_size(payload_limit),
+            )
+            .add_service(
+                grpc::PredictServer::new(service.clone()).max_decoding_message_size(payload_limit),
+            )
+            .add_service(grpc::RerankServer::new(service).max_decoding_message_size(payload_limit))
             .serve_with_shutdown(addr, shutdown::shutdown_signal())
     };
 
