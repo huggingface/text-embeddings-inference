@@ -25,6 +25,7 @@ pub fn get_runtime_compute_cap() -> Result<usize, anyhow::Error> {
 
 fn compute_cap_matching(runtime_compute_cap: usize, compile_compute_cap: usize) -> bool {
     match (runtime_compute_cap, compile_compute_cap) {
+        (70, 70) => true,
         (75, 75) => true,
         (80..=89, 80) => true,
         (86..=89, 80..=86) => true,
@@ -52,6 +53,7 @@ mod tests {
 
     #[test]
     fn test_compute_cap() {
+        assert!(compute_cap_matching(70, 70));
         assert!(compute_cap_matching(75, 75));
         assert!(compute_cap_matching(80, 80));
         assert!(compute_cap_matching(86, 86));
@@ -65,6 +67,10 @@ mod tests {
         assert!(compute_cap_matching(89, 80));
         assert!(compute_cap_matching(89, 86));
 
+        assert!(!compute_cap_matching(70, 75));
+        assert!(!compute_cap_matching(70, 80));
+        assert!(!compute_cap_matching(75, 70));
+        assert!(!compute_cap_matching(80, 70));
         assert!(!compute_cap_matching(75, 80));
         assert!(!compute_cap_matching(75, 86));
         assert!(!compute_cap_matching(75, 89));
