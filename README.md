@@ -210,6 +210,24 @@ Options:
 
           [env: MAX_BATCH_REQUESTS=]
 
+      --queue-policy <QUEUE_POLICY>
+          The order in which queued requests are selected to form the next batch.
+
+          With `fifo`, requests are batched in their arrival order. With `shortest-first`, the requests with the fewest tokens are batched first, so that a short request (e.g. a search query) does not wait behind a backlog of long ones (e.g. documents being indexed); the next batch is then only formed once the backend is ready to process it, instead of being prefetched while the previous one is processed.
+
+          Possible values:
+          - fifo:           Batch the requests in their arrival order
+          - shortest-first: Batch the requests with the fewest tokens first
+
+          [env: QUEUE_POLICY=]
+          [default: fifo]
+
+      --queue-max-wait-ms <QUEUE_MAX_WAIT_MS>
+          With `--queue-policy shortest-first`, the time in milliseconds after which a queued request is overdue. Overdue requests are batched before the shorter ones, in their arrival order, at least every other batch, so that long requests cannot be overtaken forever
+
+          [env: QUEUE_MAX_WAIT_MS=]
+          [default: 5000]
+
       --max-client-batch-size <MAX_CLIENT_BATCH_SIZE>
           Control the maximum number of inputs that a client can send in a single request
 

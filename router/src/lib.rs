@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use text_embeddings_backend::{DType, OtlpProtocol, Pool};
 use text_embeddings_core::download::{download_artifacts, ST_CONFIG_NAMES};
 use text_embeddings_core::infer::Infer;
-use text_embeddings_core::queue::Queue;
+use text_embeddings_core::queue::{Queue, QueuePolicy};
 use text_embeddings_core::tokenization::Tokenization;
 use text_embeddings_core::TextEmbeddingsError;
 use tokenizers::processors::sequence::Sequence;
@@ -54,6 +54,7 @@ pub async fn run(
     max_concurrent_requests: usize,
     max_batch_tokens: usize,
     max_batch_requests: Option<usize>,
+    queue_policy: QueuePolicy,
     max_client_batch_size: usize,
     auto_truncate: bool,
     default_prompt: Option<String>,
@@ -330,6 +331,7 @@ pub async fn run(
         max_batch_tokens,
         max_batch_requests,
         max_concurrent_requests,
+        queue_policy,
     );
 
     // Create infer task
