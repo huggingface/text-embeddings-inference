@@ -300,7 +300,7 @@ impl Qwen3Attention {
             1 => chunks.remove(0),
             _ => Tensor::cat(&chunks, 2)?,
         };
-        debug_assert_eq!(context_layer.dim(2)?, seq_len);
+        debug_assert!(context_layer.dim(2)? <= seq_len);
 
         let context_layer = context_layer.transpose(1, 2)?.flatten_from(D::Minus2)?;
 
@@ -416,6 +416,22 @@ impl Qwen3AttentionBias {
 
         Ok(Self { chunks })
     }
+
+    /// The attention bias for the last token of each sequence alone, i.e. for one row of queries
+    /// that attends to every key but the padding, causal or not; the sequences are left padded,
+    /// so that row is the last one for all of them.
+    ///
+    /// * `padding_bias` - `(batch_size, 1, 1, seq_len)` with `-inf` on the (left) padding, if any
+    fn last_tokens(padding_bias: Option<&Tensor>, seq_len: usize) -> Self {
+        Self {
+            chunks: vec![Qwen3AttentionBiasChunk {
+                start: seq_len.saturating_sub(1),
+                end: seq_len,
+                keys: seq_len,
+                bias: padding_bias.cloned(),
+            }],
+        }
+    }
 }
 
 struct Qwen3MLP {
@@ -529,6 +545,35 @@ impl Qwen3Layer {
         let output = (&mlp_output + &attn_res)?;
 
         Ok(output)
+    }
+
+    /// The layer's output for the last token of each sequence only, `(batch_size, 1, hidden)`.
+    /// The keys and the values still come from every token; the output projection, the residual
+    /// and the MLP, most of the layer's work, run on one row per sequence.
+    pub fn forward_last_tokens(
+        &self,
+        hidden_states: &Tensor,
+        attention_bias: &Qwen3AttentionBias,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Tensor> {
+        let _enter = self.span.enter();
+
+        let (normed_hidden_states, residual) =
+            self.input_layer_norm.forward(hidden_states, None)?;
+
+        let attn_output =
+            self.attention
+                .forward(&normed_hidden_states, attention_bias, cos, sin)?;
+        let residual = residual.narrow(1, residual.dim(1)? - 1, 1)?;
+
+        let (normed_attn_res_output, attn_res) = self
+            .post_attention_layer_norm
+            .forward(&attn_output, Some(&residual))?;
+
+        let mlp_output = self.mlp.forward(&normed_attn_res_output)?;
+
+        &mlp_output + &attn_res
     }
 }
 
@@ -714,8 +759,9 @@ impl Qwen3Model {
             .map(|length| max_length - length)
             .max()
             .unwrap_or(0);
+        let padding_bias = attention_bias;
         let attention_bias = Qwen3AttentionBias::new(
-            attention_bias.as_ref(),
+            padding_bias.as_ref(),
             !self.use_bidirectional_attention,
             batch_size,
             self.num_attention_heads,
@@ -740,8 +786,26 @@ impl Qwen3Model {
         let cos = cos.reshape((batch_size, 1, max_length, self.rotary_dim))?;
         let sin = sin.reshape((batch_size, 1, max_length, self.rotary_dim))?;
 
-        for layer in &self.layers {
+        // With last-token pooling and no request for the token embeddings, only the last
+        // token of each sequence leaves the model, so the last layer computes those rows alone.
+        let last_tokens = self.pool == Pool::LastToken
+            && batch.raw_indices.is_empty()
+            && !self.layers.is_empty()
+            && max_length > 0;
+        let full_layers = self.layers.len() - last_tokens as usize;
+
+        for layer in &self.layers[..full_layers] {
             hidden_states = layer.forward(&hidden_states, &attention_bias, &cos, &sin)?;
+        }
+
+        if last_tokens {
+            let attention_bias = Qwen3AttentionBias::last_tokens(padding_bias.as_ref(), max_length);
+            hidden_states = self.layers[full_layers].forward_last_tokens(
+                &hidden_states,
+                &attention_bias,
+                &cos,
+                &sin,
+            )?;
         }
 
         let (outputs, _) = self.norm.forward(&hidden_states, None)?;
@@ -755,7 +819,10 @@ impl Qwen3Model {
         let has_pooling_requests = !batch.pooled_indices.is_empty();
         let has_raw_requests = !batch.raw_indices.is_empty();
 
-        let pooled_embeddings = if has_pooling_requests {
+        let pooled_embeddings = if last_tokens {
+            // One row per sequence already, in the order of the batch
+            Some(outputs.squeeze(1)?)
+        } else if has_pooling_requests {
             match self.pool {
                 Pool::Cls => {
                     if batch_size > 1 {
@@ -924,45 +991,29 @@ mod tests {
         )
     }
 
-    /// The attention as it's computed without chunks, with the mask applied in full, for the
-    /// sequences left padded by `paddings`; returns the outputs of every sequence without padding
-    fn forward(
-        attention: &Qwen3Attention,
-        hidden_states: &Tensor,
-        paddings: &[usize],
-        causal: bool,
-        chunk_bytes: usize,
-    ) -> Result<(Vec<Tensor>, usize)> {
-        let device = hidden_states.device();
-        let (batch_size, seq_len, _) = hidden_states.dims3()?;
-
-        let padding_bias = if paddings.iter().any(|padding| *padding > 0) {
-            let bias: Vec<f32> = paddings
-                .iter()
-                .flat_map(|padding| {
-                    (0..seq_len).map(move |i| match i < *padding {
-                        true => f32::NEG_INFINITY,
-                        false => 0.,
-                    })
+    /// `(batch_size, 1, 1, seq_len)` with `-inf` on the left padding, if any
+    fn padding_bias(paddings: &[usize], seq_len: usize, device: &Device) -> Result<Option<Tensor>> {
+        if paddings.iter().all(|padding| *padding == 0) {
+            return Ok(None);
+        }
+        let bias: Vec<f32> = paddings
+            .iter()
+            .flat_map(|padding| {
+                (0..seq_len).map(move |i| match i < *padding {
+                    true => f32::NEG_INFINITY,
+                    false => 0.,
                 })
-                .collect();
-            Some(Tensor::from_vec(bias, (batch_size, 1, 1, seq_len), device)?)
-        } else {
-            None
-        };
-
-        let attention_bias = Qwen3AttentionBias::new(
-            padding_bias.as_ref(),
-            causal,
-            batch_size,
-            HEADS,
-            seq_len,
-            paddings.iter().copied().max().unwrap_or(0),
-            chunk_bytes,
-            DType::F32,
+            })
+            .collect();
+        Ok(Some(Tensor::from_vec(
+            bias,
+            (paddings.len(), 1, 1, seq_len),
             device,
-        )?;
+        )?))
+    }
 
+    fn cos_sin(paddings: &[usize], seq_len: usize, device: &Device) -> Result<(Tensor, Tensor)> {
+        let batch_size = paddings.len();
         let inv_freqs = get_inv_freqs(HEAD_DIM, 10000., device, None)?;
         let (cos, sin) = get_cos_sin(seq_len, &inv_freqs, DType::F32, true)?;
         let position_ids: Vec<u32> = paddings
@@ -976,6 +1027,36 @@ mod tests {
         let sin = sin
             .index_select(&position_ids, 0)?
             .reshape((batch_size, 1, seq_len, HEAD_DIM))?;
+        Ok((cos, sin))
+    }
+
+    /// The attention as it's computed without chunks, with the mask applied in full, for the
+    /// sequences left padded by `paddings`; returns the outputs of every sequence without padding
+    fn forward(
+        attention: &Qwen3Attention,
+        hidden_states: &Tensor,
+        paddings: &[usize],
+        causal: bool,
+        chunk_bytes: usize,
+    ) -> Result<(Vec<Tensor>, usize)> {
+        let device = hidden_states.device();
+        let (batch_size, seq_len, _) = hidden_states.dims3()?;
+
+        let padding_bias = padding_bias(paddings, seq_len, device)?;
+
+        let attention_bias = Qwen3AttentionBias::new(
+            padding_bias.as_ref(),
+            causal,
+            batch_size,
+            HEADS,
+            seq_len,
+            paddings.iter().copied().max().unwrap_or(0),
+            chunk_bytes,
+            DType::F32,
+            device,
+        )?;
+
+        let (cos, sin) = cos_sin(paddings, seq_len, device)?;
 
         let outputs = attention.forward(hidden_states, &attention_bias, &cos, &sin)?;
         let outputs = paddings
@@ -1068,6 +1149,40 @@ mod tests {
                 &[outputs[1].narrow(0, 0, prefix)?],
             )?;
             assert!(diff > 1e-3, "bidirectional rows={rows}: {diff}");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_last_tokens_attention_matches_the_last_row() -> Result<()> {
+        let device = Device::Cpu;
+        let attention = attention(&device)?;
+        let seq_len = 23;
+
+        for paddings in [vec![0], vec![0, 0, 0], vec![0, 5, 22], vec![3, 0, 9, 1]] {
+            let batch_size = paddings.len();
+            let hidden_states = Tensor::randn(0f32, 1f32, (batch_size, seq_len, HIDDEN), &device)?;
+
+            let padding_bias = padding_bias(&paddings, seq_len, &device)?;
+            let (cos, sin) = cos_sin(&paddings, seq_len, &device)?;
+            let last_tokens = Qwen3AttentionBias::last_tokens(padding_bias.as_ref(), seq_len);
+            let outputs = attention.forward(&hidden_states, &last_tokens, &cos, &sin)?;
+            assert_eq!(outputs.dims3()?, (batch_size, 1, HIDDEN));
+            let outputs: Vec<Tensor> = (0..batch_size)
+                .map(|i| outputs.i(i))
+                .collect::<Result<_>>()?;
+
+            for causal in [true, false] {
+                let (expected, _) =
+                    forward(&attention, &hidden_states, &paddings, causal, usize::MAX)?;
+                let expected: Vec<Tensor> = expected
+                    .iter()
+                    .map(|expected| expected.narrow(0, expected.dim(0)? - 1, 1))
+                    .collect::<Result<_>>()?;
+                let diff = max_abs_diff(&outputs, &expected)?;
+                assert!(diff < 1e-4, "{paddings:?} causal={causal}: {diff}");
+            }
         }
 
         Ok(())
