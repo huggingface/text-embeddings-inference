@@ -349,27 +349,16 @@ async fn rerank(
 
         // A LogitScore cross-encoder (Qwen3-Reranker) scores one chat prompt per pair;
         // framed, so truncation only ever shortens the document.
-        let response = match crate::LOGIT_SCORE_PROMPT.get() {
-            Some(prompt) => infer
-                .predict(
-                    prompt.framed(&query, &text),
-                    truncate,
-                    req.truncation_direction.into(),
-                    req.raw_scores,
-                    permit,
-                )
-                .await,
-            None => infer
-                .predict(
-                    (query, text),
-                    truncate,
-                    req.truncation_direction.into(),
-                    req.raw_scores,
-                    permit,
-                )
-                .await,
-        }
-        .map_err(ErrorResponse::from)?;
+        let response = infer
+            .predict(
+                crate::rerank_input(query, text),
+                truncate,
+                req.truncation_direction.into(),
+                req.raw_scores,
+                permit,
+            )
+            .await
+            .map_err(ErrorResponse::from)?;
 
         let score = response.results[0];
 

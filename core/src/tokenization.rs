@@ -857,4 +857,73 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn framed_input_truncates_only_the_document() {
+        let vocab = [
+            ("p".to_string(), 0),
+            ("h".to_string(), 1),
+            ("d".to_string(), 2),
+            ("e".to_string(), 3),
+            ("s".to_string(), 4),
+            ("[UNK]".to_string(), 5),
+        ];
+        let model = WordLevel::builder()
+            .vocab(vocab.into_iter().collect())
+            .unk_token("[UNK]".to_string())
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(Whitespace {}));
+
+        // 5 framing tokens (2 prefix, 2 head, 1 suffix) and a 5-token document
+        let encode = |truncate, direction, max_input_length, tokenizer: &mut Tokenizer| {
+            encode_input(
+                EncodingInput::Framed {
+                    prefix: "p p".to_string(),
+                    head: "h h".to_string(),
+                    document: " d d d d e".to_string(),
+                    suffix: "s".to_string(),
+                },
+                truncate,
+                direction,
+                max_input_length,
+                0,
+                None,
+                None,
+                None,
+                tokenizer,
+            )
+            .map(|encoding| encoding.input_ids)
+        };
+
+        // Everything fits: the parts are concatenated in order
+        assert_eq!(
+            encode(true, TruncationDirection::Right, 10, &mut tokenizer).unwrap(),
+            vec![0, 0, 1, 1, 2, 2, 2, 2, 3, 4]
+        );
+
+        // The document gets the 3 tokens the framing leaves, whatever the direction
+        assert_eq!(
+            encode(true, TruncationDirection::Right, 8, &mut tokenizer).unwrap(),
+            vec![0, 0, 1, 1, 2, 2, 2, 4]
+        );
+        assert_eq!(
+            encode(true, TruncationDirection::Left, 8, &mut tokenizer).unwrap(),
+            vec![0, 0, 1, 1, 2, 2, 3, 4]
+        );
+
+        // The framing alone fills the window: nothing is left for the document
+        let err = encode(true, TruncationDirection::Right, 5, &mut tokenizer).unwrap_err();
+        assert!(
+            matches!(&err, TextEmbeddingsError::Validation(m) if m.contains("leaving no room")),
+            "{err:?}"
+        );
+
+        // Without truncation a too long input is still rejected
+        assert!(matches!(
+            encode(false, TruncationDirection::Right, 8, &mut tokenizer),
+            Err(TextEmbeddingsError::Validation(_))
+        ));
+    }
 }

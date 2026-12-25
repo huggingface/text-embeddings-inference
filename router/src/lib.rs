@@ -92,6 +92,15 @@ impl LogitScorePrompt {
     }
 }
 
+/// The input of one (query, text) pair of a rerank request: the framed prompt for a
+/// `LogitScore` cross-encoder, the plain pair for every other reranker.
+pub(crate) fn rerank_input(query: String, text: String) -> EncodingInput {
+    match LOGIT_SCORE_PROMPT.get() {
+        Some(prompt) => prompt.framed(&query, &text),
+        None => (query, text).into(),
+    }
+}
+
 /// `modules.json` names a sentence-transformers `LogitScore` module.
 fn is_logit_score_cross_encoder(model_root: &Path) -> bool {
     let Ok(raw) = fs::read_to_string(model_root.join("modules.json")) else {
@@ -234,7 +243,10 @@ pub async fn run(
                 }
             }
             let prompt = logit_score_prompt(&model_root)?;
-            tracing::info!("LogitScore cross-encoder: reranking with instruction {:?}", prompt.instruction);
+            tracing::info!(
+                "LogitScore cross-encoder: reranking with instruction {:?}",
+                prompt.instruction
+            );
             let _ = LOGIT_SCORE_PROMPT.set(prompt);
             ModelType::Reranker(ClassifierModel {
                 id2label: HashMap::from([("0".to_string(), "yes".to_string())]),
