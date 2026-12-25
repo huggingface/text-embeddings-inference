@@ -176,7 +176,7 @@ impl DebertaV2Embeddings {
 
         if let Some(mask) = mask {
             let mut mask = mask.clone();
-            if mask.dims() != embeddings.dims() {
+            if mask.dims().len() != embeddings.dims().len() {
                 if mask.dims().len() == 4 {
                     mask = mask.squeeze(1)?.squeeze(1)?;
                 }
@@ -1211,10 +1211,13 @@ impl DebertaV2Model {
             attention_mask.as_ref(),
         )?;
 
-        let encoder_attention_mask = attention_mask
-            .as_ref()
-            .cloned()
-            .unwrap_or_else(|| Tensor::ones(shape, self.dtype, &self.device).unwrap());
+        // The encoder expects a (batch, seq_len) mask, from which it builds the pairwise
+        // (query, key) mask. The (batch, seq_len, 1) mask above would be taken as already
+        // expanded and only mask padded queries, so real tokens would attend to padding.
+        let encoder_attention_mask = match attention_mask.as_ref() {
+            Some(mask) => mask.squeeze(2)?,
+            None => Tensor::ones(shape, self.dtype, &self.device)?,
+        };
         let encoder_output =
             self.encoder
                 .forward(&embedding_output, &encoder_attention_mask, None, None)?;
@@ -1233,6 +1236,7 @@ impl DebertaV2Model {
 
                 // Select values in the batch
                 outputs = outputs.index_select(&pooled_indices, 0)?;
+                input_lengths = input_lengths.index_select(&pooled_indices, 0)?;
                 Some(pooled_indices)
             } else {
                 None
@@ -1251,7 +1255,6 @@ impl DebertaV2Model {
                         if let Some(pooled_indices) = pooled_indices {
                             // Select values in the batch
                             attention_mask = attention_mask.index_select(&pooled_indices, 0)?;
-                            input_lengths = input_lengths.index_select(&pooled_indices, 0)?;
                         };
 
                         // Mask padded values

@@ -42,6 +42,10 @@ pub trait Backend {
 
     fn is_padded(&self) -> bool;
 
+    fn supports_token_embeddings(&self) -> bool {
+        true
+    }
+
     fn embed(&self, batch: Batch) -> Result<Embeddings, BackendError>;
 
     fn predict(&self, batch: Batch) -> Result<Predictions, BackendError>;
@@ -76,6 +80,26 @@ impl fmt::Display for Pool {
             Pool::Mean => write!(f, "mean"),
             Pool::Splade => write!(f, "splade"),
             Pool::LastToken => write!(f, "last_token"),
+        }
+    }
+}
+
+/// Protocol used to export OTLP traces
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(ValueEnum))]
+pub enum OtlpProtocol {
+    /// OTLP over gRPC
+    #[default]
+    Grpc,
+    /// OTLP over HTTP with protobuf encoding
+    HttpProto,
+}
+
+impl fmt::Display for OtlpProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            OtlpProtocol::Grpc => write!(f, "grpc"),
+            OtlpProtocol::HttpProto => write!(f, "http-proto"),
         }
     }
 }

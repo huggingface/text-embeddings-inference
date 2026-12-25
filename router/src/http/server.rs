@@ -174,16 +174,14 @@ async fn predict(
 
     let (response, metadata) = match req.inputs {
         PredictInput::Single(inputs) => {
-            let counter = metrics::counter!("te_request_count", "method" => "single");
-            counter.increment(1);
+            metrics::counter!("te_request_count", "method" => "single").increment(1);
 
             let compute_chars = inputs.count_chars();
             let permit = infer.try_acquire_permit().map_err(ErrorResponse::from)?;
             let (prompt_tokens, tokenization, queue, inference, predictions) =
                 predict_inner(inputs, truncate, infer.0, info.0, Some(permit)).await?;
 
-            let counter = metrics::counter!("te_request_count", "method" => "single");
-            counter.increment(1);
+            metrics::counter!("te_request_success", "method" => "single").increment(1);
 
             (
                 PredictResponse::Single(predictions),
@@ -1624,15 +1622,21 @@ async fn metrics(prom_handle: Extension<PrometheusHandle>) -> String {
 }
 
 /// Serving method
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     infer: Infer,
     info: Info,
     addr: SocketAddr,
     prom_builder: PrometheusBuilder,
+    prometheus_port: Option<u16>,
     payload_limit: usize,
     api_key: Option<String>,
     cors_allow_origin: Option<Vec<String>>,
+    root_path: Option<String>,
 ) -> Result<(), anyhow::Error> {
+    let root_path = normalize_root_path(root_path.as_deref())?;
+    let separate_metrics = prometheus_port.is_some_and(|port| port != addr.port());
+
     // OpenAPI documentation
     #[derive(OpenApi)]
     #[openapi(
@@ -1708,37 +1712,21 @@ pub async fn run(
     )]
     struct ApiDoc;
 
-    // CORS allowed origins
-    // map to go inside the option and then map to parse from String to HeaderValue
-    // Finally, convert to AllowOrigin
-    let allow_origin: Option<AllowOrigin> = cors_allow_origin.map(|cors_allow_origin| {
-        if cors_allow_origin.iter().any(|origin| origin == "*") {
-            AllowOrigin::any()
-        } else {
-            AllowOrigin::list(
-                cors_allow_origin
-                    .into_iter()
-                    .map(|origin| origin.parse::<HeaderValue>().unwrap()),
-            )
-        }
-    });
-
-    // See: https://github.com/metrics-rs/metrics/issues/467#issuecomment-2022755151
-    let (recorder, _) = prom_builder
-        .build()
-        .context("failed to build prometheus recorder")?;
+    let (recorder, exporter) = if separate_metrics {
+        let (recorder, exporter) = prom_builder
+            .build()
+            .context("Failed to start Prometheus exporter")?;
+        (recorder, Some(exporter))
+    } else {
+        (prom_builder.build_recorder(), None)
+    };
     let prom_handle = recorder.handle();
     metrics::set_global_recorder(recorder).context("Failed to set global recorder")?;
 
-    // CORS layer
-    let allow_origin = allow_origin.unwrap_or(AllowOrigin::any());
-    let cors_layer = CorsLayer::new()
-        .allow_methods([Method::GET, Method::POST])
-        .allow_headers([http::header::CONTENT_TYPE])
-        .allow_origin(allow_origin);
+    let cors_layer = cors_layer(cors_allow_origin);
 
     // Define VertextApiDoc conditionally only if the "google" feature is enabled
-    let doc = {
+    let mut doc = {
         // avoid `mut` if possible
         #[cfg(feature = "google")]
         {
@@ -1757,6 +1745,20 @@ pub async fn run(
         #[cfg(not(feature = "google"))]
         ApiDoc::openapi()
     };
+
+    if separate_metrics {
+        doc.paths.paths.remove("/metrics");
+    }
+    if let Some(root_path) = &root_path {
+        doc.servers = Some(vec![utoipa::openapi::Server::new(root_path)]);
+    }
+    let schema_url = format!(
+        "{}/api-doc/openapi.json",
+        root_path.as_deref().unwrap_or("")
+    );
+    let swagger_ui = SwaggerUi::new("/docs")
+        .url("/api-doc/openapi.json", doc)
+        .config(utoipa_swagger_ui::Config::new([schema_url]));
 
     let mut routes = Router::new()
         // Base routes
@@ -1782,9 +1784,11 @@ pub async fn run(
         // Inference API health route
         .route("/", get(health))
         // AWS Sagemaker health route
-        .route("/ping", get(health))
-        // Prometheus metrics route
-        .route("/metrics", get(metrics));
+        .route("/ping", get(health));
+
+    if !separate_metrics {
+        public_routes = public_routes.route("/metrics", get(metrics));
+    }
 
     #[cfg(feature = "google")]
     {
@@ -1859,7 +1863,7 @@ pub async fn run(
     }
 
     let app = Router::new()
-        .merge(SwaggerUi::new("/docs").url("/api-doc/openapi.json", doc))
+        .merge(swagger_ui)
         .merge(routes)
         .merge(public_routes)
         .layer(Extension(infer))
@@ -1872,6 +1876,33 @@ pub async fn run(
         .layer(DefaultBodyLimit::max(payload_limit))
         .layer(cors_layer);
 
+    let app = match root_path {
+        Some(root_path) => {
+            tracing::info!("Serving HTTP routes under root path: {root_path}");
+            let docs_redirect = HeaderValue::from_str(&format!("{root_path}/docs/"))?;
+            Router::new()
+                .nest(&root_path, app)
+                .layer(axum::middleware::map_response(
+                    move |mut response: axum::response::Response| {
+                        let docs_redirect = docs_redirect.clone();
+                        async move {
+                            if response
+                                .headers()
+                                .get(http::header::LOCATION)
+                                .is_some_and(|location| location == "/docs/")
+                            {
+                                response
+                                    .headers_mut()
+                                    .insert(http::header::LOCATION, docs_redirect);
+                            }
+                            response
+                        }
+                    },
+                ))
+        }
+        None => app,
+    };
+
     // Run server
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
@@ -1880,12 +1911,72 @@ pub async fn run(
     tracing::info!("Starting HTTP server: {}", &addr);
     tracing::info!("Ready");
 
-    axum::serve(listener, app)
-        // Wait until all requests are finished to shut down
-        .with_graceful_shutdown(shutdown::shutdown_signal())
-        .await?;
+    let server = async {
+        axum::serve(listener, app)
+            // Wait until all requests are finished to shut down
+            .with_graceful_shutdown(shutdown::shutdown_signal())
+            .await
+    };
+    if let Some(exporter) = exporter {
+        tracing::info!(
+            "Serving Prometheus metrics on port {}",
+            prometheus_port.unwrap()
+        );
+        tokio::select! {
+            result = server => result?,
+            result = exporter => result.map_err(|_| anyhow::anyhow!("Prometheus exporter failed"))?,
+        }
+    } else {
+        server.await?;
+    }
 
     Ok(())
+}
+
+fn cors_layer(cors_allow_origin: Option<Vec<String>>) -> CorsLayer {
+    // CORS allowed origins
+    // map to go inside the option and then map to parse from String to HeaderValue
+    // Finally, convert to AllowOrigin
+    let allow_origin: Option<AllowOrigin> = cors_allow_origin.map(|cors_allow_origin| {
+        if cors_allow_origin.iter().any(|origin| origin == "*") {
+            AllowOrigin::any()
+        } else {
+            AllowOrigin::list(
+                cors_allow_origin
+                    .into_iter()
+                    .map(|origin| origin.parse::<HeaderValue>().unwrap()),
+            )
+        }
+    });
+
+    let allow_origin = allow_origin.unwrap_or(AllowOrigin::any());
+    CorsLayer::new()
+        .allow_methods([Method::GET, Method::POST])
+        // `Authorization` carries the `--api-key` bearer token
+        .allow_headers([http::header::CONTENT_TYPE, AUTHORIZATION])
+        .allow_origin(allow_origin)
+}
+
+fn normalize_root_path(root_path: Option<&str>) -> Result<Option<String>, anyhow::Error> {
+    let Some(root_path) = root_path else {
+        return Ok(None);
+    };
+
+    let root_path = root_path.trim();
+    if root_path.trim_matches('/').is_empty() {
+        return Ok(None);
+    }
+
+    if root_path.contains('?') || root_path.contains('#') {
+        anyhow::bail!("`--root-path` must be a path and cannot contain `?` or `#`");
+    }
+
+    if root_path.contains('*') || root_path.split('/').any(|segment| segment.starts_with(':')) {
+        anyhow::bail!("`--root-path` must be a literal path without route captures or wildcards");
+    }
+
+    let root_path = format!("/{}", root_path.trim_matches('/'));
+    Ok(Some(root_path))
 }
 
 impl From<&ErrorType> for StatusCode {
@@ -1930,5 +2021,72 @@ impl From<serde_json::Error> for ErrorResponse {
             error: err.to_string(),
             error_type: ErrorType::Validation,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cors_layer, normalize_root_path};
+    use axum::routing::post;
+    use axum::Router;
+
+    #[test]
+    fn normalize_root_path_ignores_empty_and_root() {
+        assert_eq!(normalize_root_path(None).unwrap(), None);
+        assert_eq!(normalize_root_path(Some("")).unwrap(), None);
+        assert_eq!(normalize_root_path(Some("   ")).unwrap(), None);
+        assert_eq!(normalize_root_path(Some("/")).unwrap(), None);
+        assert_eq!(normalize_root_path(Some("///")).unwrap(), None);
+    }
+
+    #[test]
+    fn normalize_root_path_adds_leading_slash_and_trims_trailing_slashes() {
+        assert_eq!(
+            normalize_root_path(Some("jinaai/jina-embeddings-v2-base-en")).unwrap(),
+            Some("/jinaai/jina-embeddings-v2-base-en".to_string())
+        );
+        assert_eq!(
+            normalize_root_path(Some("/jinaai/jina-embeddings-v2-base-en/")).unwrap(),
+            Some("/jinaai/jina-embeddings-v2-base-en".to_string())
+        );
+    }
+
+    #[test]
+    fn normalize_root_path_rejects_query_and_fragment() {
+        assert!(normalize_root_path(Some("/foo?bar")).is_err());
+        assert!(normalize_root_path(Some("/foo#bar")).is_err());
+    }
+
+    #[test]
+    fn normalize_root_path_rejects_route_patterns() {
+        assert!(normalize_root_path(Some("/:model")).is_err());
+        assert!(normalize_root_path(Some("/models/*rest")).is_err());
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_allows_the_api_key_header() {
+        let app = Router::new()
+            .route("/embed", post(|| async {}))
+            .layer(cors_layer(Some(vec!["http://localhost:5173".to_string()])));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        // What a browser sends before a `POST` with `Authorization: Bearer <api key>`
+        let response = reqwest::Client::new()
+            .request(reqwest::Method::OPTIONS, format!("http://{addr}/embed"))
+            .header("Origin", "http://localhost:5173")
+            .header("Access-Control-Request-Method", "POST")
+            .header(
+                "Access-Control-Request-Headers",
+                "authorization,content-type",
+            )
+            .send()
+            .await
+            .unwrap();
+        let allowed = response.headers()["access-control-allow-headers"]
+            .to_str()
+            .unwrap();
+        assert!(allowed.contains("authorization"), "{allowed}");
     }
 }
