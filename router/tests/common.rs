@@ -91,6 +91,7 @@ pub async fn start_server_with_ports(
             OtlpProtocol::Grpc,
             Some(prometheus_port),
             None,
+            None,
         )
     });
 
