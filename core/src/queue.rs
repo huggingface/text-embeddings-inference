@@ -31,11 +31,33 @@ pub struct Metadata {
     pub(crate) pooling: bool,
 }
 
+/// Order in which queued requests are selected to form the next batch
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum QueuePolicy {
+    /// Requests are batched in their arrival order
+    #[default]
+    Fifo,
+    /// The requests with the fewest tokens are batched first, so that a short request does not
+    /// wait behind a backlog of long ones.
+    ///
+    /// A request that has been waiting for more than `max_wait` is overdue: overdue requests are
+    /// batched first, in their arrival order, at least every other batch, which bounds the time a
+    /// long request can be overtaken. The batches in between are still formed shortest first so
+    /// that a backlog of overdue requests cannot hold back the short ones either.
+    ///
+    /// With this policy a batch is only formed once the backend is ready to process it, instead
+    /// of being prefetched while the previous one is processed: a prefetched batch could not be
+    /// overtaken anymore.
+    ShortestFirst { max_wait: Duration },
+}
+
 /// Request Queue
 #[derive(Debug, Clone)]
 pub struct Queue {
     /// Channel to communicate with the background queue task
     queue_sender: mpsc::Sender<QueueCommand>,
+    /// Order in which queued requests are selected to form the next batch
+    policy: QueuePolicy,
 }
 
 impl Queue {
@@ -44,6 +66,7 @@ impl Queue {
         max_batch_tokens: usize,
         max_batch_requests: Option<usize>,
         max_concurrent_requests: usize,
+        policy: QueuePolicy,
     ) -> Self {
         // Create channels
         // The queue rarely fails to send the QueueCommand due to a lack of buffer size.
@@ -57,11 +80,20 @@ impl Queue {
                 max_batch_tokens,
                 max_batch_requests,
                 max_concurrent_requests,
+                policy,
                 queue_receiver,
             )
         });
 
-        Self { queue_sender }
+        Self {
+            queue_sender,
+            policy,
+        }
+    }
+
+    /// Order in which queued requests are selected to form the next batch
+    pub fn policy(&self) -> QueuePolicy {
+        self.policy
     }
 
     /// Append an entry to the queue
@@ -101,11 +133,14 @@ fn queue_blocking_task(
     max_batch_tokens: usize,
     max_batch_requests: Option<usize>,
     max_concurrent_requests: usize,
+    policy: QueuePolicy,
     mut queue_receiver: mpsc::Receiver<QueueCommand>,
 ) {
     let capacity = max_batch_requests.unwrap_or(max_concurrent_requests);
 
     let mut entries: VecDeque<Entry> = VecDeque::with_capacity(max_concurrent_requests);
+    // `QueuePolicy::ShortestFirst` only: whether the previous batch was led by overdue entries
+    let mut overdue_first = false;
 
     while let Some(cmd) = queue_receiver.blocking_recv() {
         match cmd {
@@ -138,6 +173,15 @@ fn queue_blocking_task(
 
                 let mut entry_index = 0;
 
+                // `QueuePolicy::ShortestFirst` only: entries that do not fit in this batch but do
+                // not prevent the following ones from being considered
+                let mut skipped = Vec::new();
+
+                if let QueuePolicy::ShortestFirst { max_wait } = policy {
+                    overdue_first =
+                        order_shortest_first(&mut entries, max_wait, Instant::now(), overdue_first);
+                }
+
                 while let Some(entry) = entries.pop_front() {
                     // Filter entries where the response receiver was dropped (== entries where the request
                     // was dropped by the client)
@@ -159,6 +203,13 @@ fn queue_blocking_task(
                     };
 
                     if total_tokens > max_batch_tokens {
+                        // The entries are not ordered by length when overdue ones are served
+                        // first: keep looking for entries that fit in the remaining budget
+                        if matches!(policy, QueuePolicy::ShortestFirst { .. }) {
+                            skipped.push(entry);
+                            continue;
+                        }
+
                         entries.push_front(entry);
                         break;
                     }
@@ -184,6 +235,9 @@ fn queue_blocking_task(
                         break;
                     }
                 }
+
+                // The order of the remaining entries is computed again for the next batch
+                entries.extend(skipped);
 
                 let batch_size = metadata.len();
                 let next_batch = if metadata.is_empty() {
@@ -214,6 +268,33 @@ fn queue_blocking_task(
     }
 }
 
+/// Order `entries` for `QueuePolicy::ShortestFirst`: overdue entries first in their arrival order
+/// if they are served first in this batch, then the other entries by increasing number of tokens.
+///
+/// Overdue entries are served first when the previous batch did not serve them first
+/// (`overdue_first`), or when every entry is overdue. Returns whether they are for this batch.
+fn order_shortest_first(
+    entries: &mut VecDeque<Entry>,
+    max_wait: Duration,
+    now: Instant,
+    overdue_first: bool,
+) -> bool {
+    let entries = entries.make_contiguous();
+
+    // Arrival order: the entries waiting for the longest time come first
+    entries.sort_by_key(|entry| entry.metadata.queue_time);
+    let overdue = entries.partition_point(|entry| {
+        now.saturating_duration_since(entry.metadata.queue_time) >= max_wait
+    });
+    let overdue_first = overdue > 0 && (!overdue_first || overdue == entries.len());
+
+    // The sort is stable: entries with the same length stay in their arrival order
+    let by_length = if overdue_first { overdue } else { 0 };
+    entries[by_length..].sort_by_key(|entry| entry.encoding.input_ids.len());
+
+    overdue_first
+}
+
 /// Record that a batch pulled from the queue was handed over to the backend for inference.
 ///
 /// `te_queue_size` tracks the number of requests waiting for inference: a request is counted from
@@ -237,7 +318,7 @@ enum QueueCommand {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
     use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -259,7 +340,7 @@ mod tests {
     }
 
     /// `te_queue_size` is global to the test binary: tests reading it must not run concurrently
-    fn queue_size_lock() -> MutexGuard<'static, ()> {
+    pub(crate) fn queue_size_lock() -> MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
         let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         snapshotter();
@@ -296,7 +377,19 @@ mod tests {
         }
     }
 
-    fn append(queue: &Queue, n_tokens: usize) -> Receiver<Result<InferResult, BackendError>> {
+    pub(crate) fn append(
+        queue: &Queue,
+        n_tokens: usize,
+    ) -> Receiver<Result<InferResult, BackendError>> {
+        append_queued_for(queue, n_tokens, Duration::ZERO)
+    }
+
+    /// Append a request that has already been waiting for `waiting`
+    fn append_queued_for(
+        queue: &Queue,
+        n_tokens: usize,
+        waiting: Duration,
+    ) -> Receiver<Result<InferResult, BackendError>> {
         let (response_tx, response_rx) = oneshot::channel();
         queue.append(Entry {
             encoding: ValidEncoding {
@@ -307,7 +400,7 @@ mod tests {
             metadata: Metadata {
                 response_tx,
                 tokenization: Duration::ZERO,
-                queue_time: Instant::now(),
+                queue_time: Instant::now().checked_sub(waiting).unwrap(),
                 prompt_tokens: n_tokens,
                 pooling: true,
             },
@@ -315,11 +408,142 @@ mod tests {
         response_rx
     }
 
+    /// Number of tokens of each request of the next batch, in batch order
+    fn next_batch_tokens(runtime: &Runtime, queue: &Queue) -> Vec<usize> {
+        match runtime.block_on(queue.next_batch()) {
+            None => vec![],
+            Some((metadata, batch)) => {
+                // Keep `te_queue_size` balanced for the tests reading it
+                record_batch_dispatched(metadata.len());
+                assert_eq!(batch.len(), metadata.len());
+                metadata.iter().map(|m| m.prompt_tokens).collect()
+            }
+        }
+    }
+
+    #[test]
+    fn test_fifo_batches_requests_in_arrival_order() {
+        let _lock = queue_size_lock();
+        let runtime = Runtime::new().unwrap();
+        let queue = Queue::new(false, 16, None, 16, QueuePolicy::Fifo);
+
+        let _receivers = [append(&queue, 12), append(&queue, 10), append(&queue, 2)];
+
+        // The short request waits behind the long ones, even if it fits in the first batch
+        assert_eq!(next_batch_tokens(&runtime, &queue), [12]);
+        assert_eq!(next_batch_tokens(&runtime, &queue), [10, 2]);
+        assert!(next_batch_tokens(&runtime, &queue).is_empty());
+    }
+
+    #[test]
+    fn test_shortest_first_batches_short_requests_first() {
+        let _lock = queue_size_lock();
+        let runtime = Runtime::new().unwrap();
+        let policy = QueuePolicy::ShortestFirst {
+            max_wait: Duration::from_secs(3600),
+        };
+        let queue = Queue::new(false, 16, None, 16, policy);
+
+        let _receivers = [
+            append(&queue, 16),
+            append(&queue, 12),
+            append(&queue, 3),
+            append(&queue, 16),
+            append(&queue, 2),
+        ];
+
+        assert_eq!(next_batch_tokens(&runtime, &queue), [2, 3]);
+        assert_eq!(next_batch_tokens(&runtime, &queue), [12]);
+        // Requests of the same length keep their arrival order
+        assert_eq!(next_batch_tokens(&runtime, &queue), [16]);
+        assert_eq!(next_batch_tokens(&runtime, &queue), [16]);
+        assert!(next_batch_tokens(&runtime, &queue).is_empty());
+    }
+
+    #[test]
+    fn test_shortest_first_respects_max_batch_requests_and_padding() {
+        let _lock = queue_size_lock();
+        let runtime = Runtime::new().unwrap();
+        let policy = QueuePolicy::ShortestFirst {
+            max_wait: Duration::from_secs(3600),
+        };
+        // Padded model: a batch costs `max_length * batch_size` tokens
+        let queue = Queue::new(true, 16, Some(3), 16, policy);
+
+        let _receivers = [
+            append(&queue, 8),
+            append(&queue, 2),
+            append(&queue, 2),
+            append(&queue, 2),
+            append(&queue, 2),
+        ];
+
+        assert_eq!(next_batch_tokens(&runtime, &queue), [2, 2, 2]);
+        // 2 requests padded to 8 tokens
+        assert_eq!(next_batch_tokens(&runtime, &queue), [2, 8]);
+        assert!(next_batch_tokens(&runtime, &queue).is_empty());
+    }
+
+    #[test]
+    fn test_shortest_first_does_not_starve_long_requests() {
+        let _lock = queue_size_lock();
+        let runtime = Runtime::new().unwrap();
+        let policy = QueuePolicy::ShortestFirst {
+            max_wait: Duration::from_secs(60),
+        };
+        let queue = Queue::new(false, 16, None, 16, policy);
+
+        let _receivers = [
+            // Overdue requests, the oldest one was appended last
+            append_queued_for(&queue, 14, Duration::from_secs(100)),
+            append_queued_for(&queue, 15, Duration::from_secs(200)),
+            append_queued_for(&queue, 16, Duration::from_secs(300)),
+            append(&queue, 3),
+            append(&queue, 2),
+            append(&queue, 1),
+        ];
+
+        // Overdue requests are served first, the oldest one first. The remaining budget is given
+        // to the requests that fit, shortest first
+        assert_eq!(next_batch_tokens(&runtime, &queue), [16]);
+        // ... but not twice in a row, otherwise a backlog of overdue requests would turn the
+        // queue into a FIFO again
+        assert_eq!(next_batch_tokens(&runtime, &queue), [1, 2, 3]);
+        // The second overdue request does not fit with the first one and is skipped
+        assert_eq!(next_batch_tokens(&runtime, &queue), [15]);
+        // Not led by the overdue request this time: a new short request still goes first
+        let _late = append(&queue, 1);
+        assert_eq!(next_batch_tokens(&runtime, &queue), [1, 14]);
+        assert!(next_batch_tokens(&runtime, &queue).is_empty());
+    }
+
+    #[test]
+    fn test_shortest_first_fills_overdue_batches_with_short_requests() {
+        let _lock = queue_size_lock();
+        let runtime = Runtime::new().unwrap();
+        let policy = QueuePolicy::ShortestFirst {
+            max_wait: Duration::from_secs(60),
+        };
+        let queue = Queue::new(false, 16, None, 16, policy);
+
+        let _receivers = [
+            append_queued_for(&queue, 10, Duration::from_secs(200)),
+            append_queued_for(&queue, 10, Duration::from_secs(100)),
+            append(&queue, 8),
+            append(&queue, 4),
+        ];
+
+        assert_eq!(next_batch_tokens(&runtime, &queue), [10, 4]);
+        assert_eq!(next_batch_tokens(&runtime, &queue), [8]);
+        assert_eq!(next_batch_tokens(&runtime, &queue), [10]);
+        assert!(next_batch_tokens(&runtime, &queue).is_empty());
+    }
+
     #[test]
     fn test_queue_size_counts_batched_requests_until_dispatched() {
         let _lock = queue_size_lock();
         let runtime = Runtime::new().unwrap();
-        let queue = Queue::new(false, 1024, None, 16);
+        let queue = Queue::new(false, 1024, None, 16, QueuePolicy::Fifo);
 
         let _receivers: Vec<_> = (0..4).map(|_| append(&queue, 8)).collect();
         wait_for_queue_size(4);
@@ -344,7 +568,7 @@ mod tests {
         let _lock = queue_size_lock();
         let runtime = Runtime::new().unwrap();
         // Room for two 8 tokens requests per batch
-        let queue = Queue::new(false, 16, None, 16);
+        let queue = Queue::new(false, 16, None, 16, QueuePolicy::Fifo);
 
         let _first = append(&queue, 8);
         let dropped = append(&queue, 8);

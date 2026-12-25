@@ -1,4 +1,4 @@
-use crate::queue::{record_batch_dispatched, Entry, Metadata, NextBatch, Queue};
+use crate::queue::{record_batch_dispatched, Entry, Metadata, NextBatch, Queue, QueuePolicy};
 use crate::tokenization::{EncodingInput, RawEncoding, Tokenization};
 use crate::TextEmbeddingsError;
 use std::sync::Arc;
@@ -37,15 +37,24 @@ impl Infer {
         // Bound channel to 1 to be able to prefetch one batch
         let (embed_sender, embed_receiver) = mpsc::channel(1);
 
+        // A prefetched batch cannot be overtaken by the requests queued while it waits for the
+        // backend: with `QueuePolicy::ShortestFirst`, the backend task signals when it is done
+        // with a batch and the next one is only formed at that point
+        let backend_ready = match queue.policy() {
+            QueuePolicy::Fifo => None,
+            QueuePolicy::ShortestFirst { .. } => Some(Arc::new(Notify::new())),
+        };
+
         // Batching task
         tokio::spawn(batching_task(
             queue.clone(),
             notify_batching_task.clone(),
             embed_sender,
+            backend_ready.clone(),
         ));
 
         // Create embed task to communicate with backend
-        tokio::spawn(backend_task(backend.clone(), embed_receiver));
+        tokio::spawn(backend_task(backend.clone(), embed_receiver, backend_ready));
 
         // Inference limit with a semaphore
         let semaphore = Arc::new(Semaphore::new(max_concurrent_requests));
@@ -508,7 +517,12 @@ impl Infer {
 }
 
 #[instrument(skip_all)]
-async fn batching_task(queue: Queue, notify: Arc<Notify>, embed_sender: mpsc::Sender<NextBatch>) {
+async fn batching_task(
+    queue: Queue,
+    notify: Arc<Notify>,
+    embed_sender: mpsc::Sender<NextBatch>,
+    backend_ready: Option<Arc<Notify>>,
+) {
     loop {
         notify.notified().await;
 
@@ -520,6 +534,12 @@ async fn batching_task(queue: Queue, notify: Arc<Notify>, embed_sender: mpsc::Se
 
             while let Some(next_batch) = queue.next_batch().await {
                 permit.send(next_batch);
+
+                // Do not prefetch the next batch: wait for the backend to be done with this one
+                if let Some(backend_ready) = &backend_ready {
+                    backend_ready.notified().await;
+                }
+
                 permit = embed_sender
                     .reserve()
                     .await
@@ -530,7 +550,11 @@ async fn batching_task(queue: Queue, notify: Arc<Notify>, embed_sender: mpsc::Se
 }
 
 #[instrument(skip_all)]
-async fn backend_task(backend: Backend, mut embed_receiver: mpsc::Receiver<NextBatch>) {
+async fn backend_task(
+    backend: Backend,
+    mut embed_receiver: mpsc::Receiver<NextBatch>,
+    backend_ready: Option<Arc<Notify>>,
+) {
     while let Some(batch) = embed_receiver.recv().await {
         record_batch_dispatched(batch.0.len());
 
@@ -609,6 +633,11 @@ async fn backend_task(backend: Backend, mut embed_receiver: mpsc::Receiver<NextB
                 });
             }
         };
+
+        // The batching task can form the next batch
+        if let Some(backend_ready) = &backend_ready {
+            backend_ready.notify_one();
+        }
     }
 }
 
@@ -703,6 +732,113 @@ pub struct AllEmbeddingsInferResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::tests::{append, queue_size_lock};
+    use tokio::runtime::Runtime;
+
+    /// Spawn the batching task of `queue`, the test plays the role of the backend task
+    fn spawn_batching_task(
+        runtime: &Runtime,
+        queue: &Queue,
+        backend_ready: Option<Arc<Notify>>,
+    ) -> (Arc<Notify>, mpsc::Receiver<NextBatch>) {
+        let notify = Arc::new(Notify::new());
+        let (embed_sender, embed_receiver) = mpsc::channel(1);
+        runtime.spawn(batching_task(
+            queue.clone(),
+            notify.clone(),
+            embed_sender,
+            backend_ready,
+        ));
+        (notify, embed_receiver)
+    }
+
+    /// Number of tokens of each request of a batch, in batch order
+    fn batch_tokens((metadata, _): NextBatch) -> Vec<usize> {
+        // Keep `te_queue_size` balanced for the tests reading it
+        record_batch_dispatched(metadata.len());
+        metadata.iter().map(|m| m.prompt_tokens).collect()
+    }
+
+    /// Let the queue and the batching task process what was sent to them
+    fn settle() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    #[test]
+    fn batching_task_prefetches_one_batch_with_fifo() {
+        let _lock = queue_size_lock();
+        let runtime = Runtime::new().unwrap();
+        let queue = Queue::new(false, 16, None, 16, QueuePolicy::Fifo);
+        let (notify, mut embed_receiver) = spawn_batching_task(&runtime, &queue, None);
+
+        // The backend starts to process a first batch
+        let _first = append(&queue, 16);
+        notify.notify_one();
+        assert_eq!(batch_tokens(embed_receiver.blocking_recv().unwrap()), [16]);
+
+        // Requests queued while the backend is busy
+        let _second = append(&queue, 8);
+        notify.notify_one();
+        settle();
+        let _third = append(&queue, 2);
+        notify.notify_one();
+        settle();
+
+        // The second request was batched as soon as it was queued: the batch is already waiting
+        // for the backend, and the third request could not join it
+        assert_eq!(batch_tokens(embed_receiver.try_recv().unwrap()), [8]);
+        assert_eq!(batch_tokens(embed_receiver.blocking_recv().unwrap()), [2]);
+
+        settle();
+        assert!(embed_receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn batching_task_waits_for_the_backend_with_shortest_first() {
+        let _lock = queue_size_lock();
+        let runtime = Runtime::new().unwrap();
+        let policy = QueuePolicy::ShortestFirst {
+            max_wait: Duration::from_secs(3600),
+        };
+        let queue = Queue::new(false, 16, None, 16, policy);
+        let backend_ready = Arc::new(Notify::new());
+        let (notify, mut embed_receiver) =
+            spawn_batching_task(&runtime, &queue, Some(backend_ready.clone()));
+
+        // The backend starts to process a first batch
+        let _first = append(&queue, 16);
+        notify.notify_one();
+        assert_eq!(batch_tokens(embed_receiver.blocking_recv().unwrap()), [16]);
+
+        // Requests queued while the backend is busy: two long ones, then a short one
+        let _second = append(&queue, 16);
+        notify.notify_one();
+        settle();
+        let _third = append(&queue, 8);
+        let _fourth = append(&queue, 2);
+        notify.notify_one();
+        settle();
+
+        // No batch is formed until the backend is done with the first one
+        assert!(embed_receiver.try_recv().is_err());
+
+        // The short request is served in the very next batch, ahead of the long ones that were
+        // queued before it
+        backend_ready.notify_one();
+        assert_eq!(
+            batch_tokens(embed_receiver.blocking_recv().unwrap()),
+            [2, 8]
+        );
+        settle();
+        assert!(embed_receiver.try_recv().is_err());
+
+        backend_ready.notify_one();
+        assert_eq!(batch_tokens(embed_receiver.blocking_recv().unwrap()), [16]);
+
+        backend_ready.notify_one();
+        settle();
+        assert!(embed_receiver.try_recv().is_err());
+    }
 
     #[test]
     fn normalize_zero_embedding() {

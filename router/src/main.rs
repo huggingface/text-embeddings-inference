@@ -1,13 +1,23 @@
 use anyhow::Result;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use opentelemetry::global;
+use std::time::Duration;
 use veil::Redact;
 
 use text_embeddings_backend::{DType, OtlpProtocol};
+use text_embeddings_core::queue::QueuePolicy;
 
 #[cfg(not(target_os = "linux"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum QueuePolicyArg {
+    /// Batch the requests in their arrival order
+    Fifo,
+    /// Batch the requests with the fewest tokens first
+    ShortestFirst,
+}
 
 /// App Configuration
 #[derive(Parser, Redact)]
@@ -76,6 +86,22 @@ struct Args {
     /// Optionally control the maximum number of individual requests in a batch
     #[clap(long, env)]
     max_batch_requests: Option<usize>,
+
+    /// The order in which queued requests are selected to form the next batch.
+    ///
+    /// With `fifo`, requests are batched in their arrival order. With `shortest-first`, the
+    /// requests with the fewest tokens are batched first, so that a short request (e.g. a search
+    /// query) does not wait behind a backlog of long ones (e.g. documents being indexed); the
+    /// next batch is then only formed once the backend is ready to process it, instead of being
+    /// prefetched while the previous one is processed.
+    #[clap(default_value = "fifo", long, env, value_enum)]
+    queue_policy: QueuePolicyArg,
+
+    /// With `--queue-policy shortest-first`, the time in milliseconds after which a queued
+    /// request is overdue. Overdue requests are batched before the shorter ones, in their arrival
+    /// order, at least every other batch, so that long requests cannot be overtaken forever.
+    #[clap(default_value = "5000", long, env)]
+    queue_max_wait_ms: u64,
 
     /// Control the maximum number of inputs that a client can send in a single request
     #[clap(default_value = "32", long, env)]
@@ -260,6 +286,13 @@ async fn main() -> Result<()> {
         .served_model_name
         .unwrap_or_else(|| args.model_id.clone());
 
+    let queue_policy = match args.queue_policy {
+        QueuePolicyArg::Fifo => QueuePolicy::Fifo,
+        QueuePolicyArg::ShortestFirst => QueuePolicy::ShortestFirst {
+            max_wait: Duration::from_millis(args.queue_max_wait_ms),
+        },
+    };
+
     text_embeddings_router::run(
         args.model_id,
         args.revision,
@@ -270,6 +303,7 @@ async fn main() -> Result<()> {
         args.max_concurrent_requests,
         args.max_batch_tokens,
         args.max_batch_requests,
+        queue_policy,
         args.max_client_batch_size,
         args.auto_truncate,
         args.default_prompt,
