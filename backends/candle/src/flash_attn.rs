@@ -47,6 +47,10 @@ pub(crate) fn flash_attn_varlen(
         #[cfg(feature = "flash-attn-v1")]
         {
             use candle_flash_attn_v1::flash_attn_varlen;
+            // candle-flash-attn-v1 0.0.1 sizes `softmax_lse` from `max_seqlen_q`, but
+            // the kernel indexes it with `max_seqlen_q` rounded up to a multiple of 16.
+            // Pass the rounded value so that the writes stay inside the allocation.
+            let max_seqlen_q = max_seqlen_q.div_ceil(16) * 16;
             return flash_attn_varlen(
                 q,
                 k,
