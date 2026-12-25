@@ -106,16 +106,14 @@ impl Qwen3Attention {
         })
     }
 
-    pub fn forward(
+    /// Queries, keys and values of every token, normalised and rotated: `[tokens, heads, head_dim]`
+    /// for the queries, `[tokens, kv_heads, head_dim]` for the keys and the values.
+    fn query_key_value(
         &self,
         hidden_states: &Tensor,
-        cu_seqlens: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
-        max_s: usize,
-    ) -> Result<Tensor> {
-        let _enter = self.span.enter();
-
+    ) -> Result<(Tensor, Tensor, Tensor)> {
         let q = self.q_proj.forward(hidden_states)?;
         let k = self.k_proj.forward(hidden_states)?;
         let v = self.v_proj.forward(hidden_states)?;
@@ -152,6 +150,21 @@ impl Qwen3Attention {
 
         apply_rotary_inplace(&q, &k, &cos, &sin, true)?;
 
+        Ok((q, k, v))
+    }
+
+    pub fn forward(
+        &self,
+        hidden_states: &Tensor,
+        cu_seqlens: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        max_s: usize,
+    ) -> Result<Tensor> {
+        let _enter = self.span.enter();
+
+        let (q, k, v) = self.query_key_value(hidden_states, cos, sin)?;
+
         let attention = flash_attn_varlen(
             &q,
             &k,
@@ -164,6 +177,54 @@ impl Qwen3Attention {
             self.softmax_scale,
             // NOTE: When `use_bidirectional_attention=true` then that implies that `causal=false`
             !self.use_bidirectional_attention,
+            None,
+            None,
+        )?;
+        let attention = attention.flatten_from(candle::D::Minus2)?;
+
+        self.o_proj.forward(&attention)
+    }
+
+    /// The attention output of the last token of each sequence only: `[sequences, hidden_size]`.
+    ///
+    /// `last_tokens` holds the row of each sequence's last token and `cu_last_tokens` is the
+    /// cumulative sequence lengths of that one-token-per-sequence query (`0, 1, .., sequences`).
+    /// The last token sees every key of its own sequence whether the model is causal or not,
+    /// so the attention runs without a causal mask: flash attention v1 aligns a causal mask on
+    /// the first key, which would leave a single query row with one key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_last_tokens(
+        &self,
+        hidden_states: &Tensor,
+        cu_seqlens: &Tensor,
+        cu_last_tokens: &Tensor,
+        last_tokens: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        max_s: usize,
+    ) -> Result<Tensor> {
+        let _enter = self.span.enter();
+
+        // The rotary kernel takes as many query rows as key rows, so the queries are
+        // reduced to the last tokens after it.
+        let (q, k, v) = self.query_key_value(hidden_states, cos, sin)?;
+        let q = index_select(&q.flatten_from(1)?, last_tokens, 0)?.reshape((
+            (),
+            self.num_attention_heads,
+            self.attention_head_size,
+        ))?;
+
+        let attention = flash_attn_varlen(
+            &q,
+            &k,
+            &v,
+            None,
+            cu_last_tokens,
+            cu_seqlens,
+            1,
+            max_s,
+            self.softmax_scale,
+            false,
             None,
             None,
         )?;
@@ -275,6 +336,45 @@ impl Qwen3Layer {
         let attn_output =
             self.attention
                 .forward(&normed_hidden_states, cu_seqlens, cos, sin, max_s)?;
+
+        let (normed_attn_res_output, attn_res) = self
+            .post_attention_layer_norm
+            .forward(&attn_output, Some(&res))?;
+
+        let mlp_output = self.mlp.forward(&normed_attn_res_output)?;
+
+        Ok((mlp_output, attn_res))
+    }
+
+    /// The layer's output for the last token of each sequence only. The keys and the values
+    /// still come from every token; the output projection, the residual and the MLP, most of
+    /// the layer's work, run on one row per sequence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_last_tokens(
+        &self,
+        hidden_states: &Tensor,
+        residual: Option<&Tensor>,
+        cu_seqlens: &Tensor,
+        cu_last_tokens: &Tensor,
+        last_tokens: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        max_s: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        let _enter = self.span.enter();
+
+        let (normed_hidden_states, res) = self.input_layer_norm.forward(hidden_states, residual)?;
+
+        let attn_output = self.attention.forward_last_tokens(
+            &normed_hidden_states,
+            cu_seqlens,
+            cu_last_tokens,
+            last_tokens,
+            cos,
+            sin,
+            max_s,
+        )?;
+        let res = index_select(&res, last_tokens, 0)?;
 
         let (normed_attn_res_output, attn_res) = self
             .post_attention_layer_norm
@@ -411,12 +511,54 @@ impl FlashQwen3Model {
         let cos = index_select(&self.cos_cache, &position_ids, 0)?;
         let sin = index_select(&self.sin_cache, &position_ids, 0)?;
 
+        // With last-token pooling and no request for the token embeddings, only the last
+        // token of each sequence leaves the model, so the last layer computes those rows alone.
+        let last_tokens = if self.pool == Pool::LastToken
+            && batch.raw_indices.is_empty()
+            && !self.layers.is_empty()
+            // Every sequence has a last token: an empty batch or an empty sequence takes the
+            // previous path, which has no row index to compute.
+            && batch_size > 0
+            && batch
+                .cumulative_seq_lengths
+                .windows(2)
+                .all(|bounds| bounds[1] > bounds[0])
+        {
+            let rows: Vec<u32> = batch.cumulative_seq_lengths[1..]
+                .iter()
+                .map(|end| end - 1)
+                .collect();
+            let cu_rows: Vec<u32> = (0..=batch_size as u32).collect();
+            Some((
+                Tensor::from_vec(rows, batch_size, &self.device)?,
+                Tensor::from_vec(cu_rows, batch_size + 1, &self.device)?,
+            ))
+        } else {
+            None
+        };
+        let full_layers = self.layers.len() - last_tokens.is_some() as usize;
+
         let mut residual = None;
-        for layer in &self.layers {
+        for layer in &self.layers[..full_layers] {
             let (h, r) = layer.forward(
                 &hidden_states,
                 residual.as_ref(),
                 &cu_seqlens,
+                &cos,
+                &sin,
+                batch.max_length as usize,
+            )?;
+            hidden_states = h;
+            residual = Some(r);
+        }
+
+        if let Some((last_tokens, cu_last_tokens)) = &last_tokens {
+            let (h, r) = self.layers[full_layers].forward_last_tokens(
+                &hidden_states,
+                residual.as_ref(),
+                &cu_seqlens,
+                cu_last_tokens,
+                last_tokens,
                 &cos,
                 &sin,
                 batch.max_length as usize,
@@ -437,7 +579,10 @@ impl FlashQwen3Model {
         let has_pooling_requests = !batch.pooled_indices.is_empty();
         let has_raw_requests = !batch.raw_indices.is_empty();
 
-        let pooled_embeddings = if has_pooling_requests {
+        let pooled_embeddings = if last_tokens.is_some() {
+            // One row per sequence already, in the order of the batch.
+            Some(outputs.clone())
+        } else if has_pooling_requests {
             match self.pool {
                 // CLS and LastToken pooling
                 Pool::Cls | Pool::LastToken => {
