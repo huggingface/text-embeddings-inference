@@ -489,7 +489,7 @@ impl Backend {
 }
 
 #[cfg(test)]
-mod tests {
+mod warmup_tokens_tests {
     use super::effective_warmup_tokens;
 
     #[test]
