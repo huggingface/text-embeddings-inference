@@ -66,6 +66,17 @@ pub async fn download_artifacts(api: &ApiRepo, pool_config: bool) -> Result<Path
             err
         });
 
+    // sentence-transformers CrossEncoder files: `modules.json` names the head, and a
+    // `LogitScore` head (Qwen3-Reranker) needs its config and the chat template. All three
+    // are optional: most models have none of them, so a miss is not even a warning.
+    for file in [
+        "modules.json",
+        "chat_template.jinja",
+        "1_LogitScore/config.json",
+    ] {
+        let _ = download_file(api, file).await;
+    }
+
     download_file(api, "config.json").await?;
     let path = download_file(api, "tokenizer.json").await?;
 

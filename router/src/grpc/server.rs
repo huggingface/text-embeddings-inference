@@ -274,6 +274,17 @@ impl TextEmbeddingsService {
             EncodingInput::Single(s) => s.chars().count(),
             EncodingInput::Dual(s1, s2) => s1.chars().count() + s2.chars().count(),
             EncodingInput::Ids(_) => unreachable!(),
+            EncodingInput::Framed {
+                prefix,
+                head,
+                document,
+                suffix,
+            } => {
+                prefix.chars().count()
+                    + head.chars().count()
+                    + document.chars().count()
+                    + suffix.chars().count()
+            }
         };
 
         let response = self
