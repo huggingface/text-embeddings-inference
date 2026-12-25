@@ -340,6 +340,64 @@ fn tokenize_input(
                     .encode::<(String, String)>((s1, s2), add_special_tokens)?,
             )
         }
+        EncodingInput::Framed {
+            prefix,
+            head,
+            document,
+            suffix,
+        } => {
+            if pre_prompt.is_some() {
+                return Err(TextEmbeddingsError::Validation(
+                    "`prompt_name` cannot be set with framed inputs".to_string(),
+                ));
+            }
+
+            // The framing is tokenized on its own and never truncated; the document gets
+            // whatever budget is left. Special tokens in the framing (`<|im_start|>`...) are
+            // added tokens, so they are recognized without the post-processor; the
+            // post-processor itself is not applied, as the framing is the whole template.
+            let prefix_encoding = tokenizer
+                .with_truncation(None)?
+                .encode::<&str>(&prefix, false)?;
+            let head_encoding = tokenizer.encode::<&str>(&head, false)?;
+            let suffix_encoding = tokenizer.encode::<&str>(&suffix, false)?;
+            let framing = prefix_encoding.len() + head_encoding.len() + suffix_encoding.len();
+
+            let document_encoding = match truncate_params {
+                Some(params) => {
+                    let budget = params.max_length.saturating_sub(framing);
+                    if budget == 0 {
+                        return Err(TextEmbeddingsError::Validation(format!(
+                            "the prompt framing (instruction and query) takes {framing} tokens, \
+                             leaving no room for the document within {} tokens",
+                            params.max_length
+                        )));
+                    }
+                    tokenizer
+                        .with_truncation(Some(TruncationParams {
+                            max_length: budget,
+                            ..params
+                        }))?
+                        .encode::<&str>(&document, false)?
+                }
+                None => tokenizer
+                    .with_truncation(None)?
+                    .encode::<&str>(&document, false)?,
+            };
+
+            (
+                None,
+                RawEncoding::merge(
+                    vec![
+                        prefix_encoding,
+                        head_encoding,
+                        document_encoding,
+                        suffix_encoding,
+                    ],
+                    false,
+                ),
+            )
+        }
         // input is encoded -> convert to tokenizers Encoding
         EncodingInput::Ids(ids) => {
             if let Some(mut pre_prompt) = pre_prompt {
@@ -425,6 +483,17 @@ pub enum EncodingInput {
     Single(String),
     Dual(String, String),
     Ids(Vec<u32>),
+    /// A prompt whose framing must survive truncation: `prefix`, `head` and `suffix` are
+    /// tokenized as they are and only `document` is ever truncated, so a long document can
+    /// never push the scoring position (the suffix) or the query (the head) out of the
+    /// window. This is how the Qwen3-Reranker reference tokenizes: prefix tokens, body
+    /// tokens cut to the remaining budget, suffix tokens.
+    Framed {
+        prefix: String,
+        head: String,
+        document: String,
+        suffix: String,
+    },
 }
 
 impl EncodingInput {
@@ -433,6 +502,7 @@ impl EncodingInput {
             EncodingInput::Single(s) => s.is_empty(),
             EncodingInput::Dual(s1, s2) => s1.is_empty() && s2.is_empty(),
             EncodingInput::Ids(v) => v.is_empty(),
+            EncodingInput::Framed { head, document, .. } => head.is_empty() && document.is_empty(),
         }
     }
 
@@ -441,6 +511,17 @@ impl EncodingInput {
             EncodingInput::Single(s) => s.chars().count(),
             EncodingInput::Dual(s1, s2) => s1.chars().count() + s2.chars().count(),
             EncodingInput::Ids(v) => v.len(),
+            EncodingInput::Framed {
+                prefix,
+                head,
+                document,
+                suffix,
+            } => {
+                prefix.chars().count()
+                    + head.chars().count()
+                    + document.chars().count()
+                    + suffix.chars().count()
+            }
         }
     }
 
@@ -472,6 +553,16 @@ impl EncodingInput {
                 truncate_string(s2, limit - s1.chars().count());
             }
             EncodingInput::Ids(_) => {}
+            EncodingInput::Framed {
+                prefix,
+                head,
+                document,
+                suffix,
+            } => {
+                // Only the document gives way; the framing is part of the prompt.
+                let framing = prefix.len() + head.len() + suffix.len();
+                truncate_string(document, limit.saturating_sub(framing));
+            }
         }
     }
 }
@@ -765,5 +856,74 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn framed_input_truncates_only_the_document() {
+        let vocab = [
+            ("p".to_string(), 0),
+            ("h".to_string(), 1),
+            ("d".to_string(), 2),
+            ("e".to_string(), 3),
+            ("s".to_string(), 4),
+            ("[UNK]".to_string(), 5),
+        ];
+        let model = WordLevel::builder()
+            .vocab(vocab.into_iter().collect())
+            .unk_token("[UNK]".to_string())
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(Whitespace {}));
+
+        // 5 framing tokens (2 prefix, 2 head, 1 suffix) and a 5-token document
+        let encode = |truncate, direction, max_input_length, tokenizer: &mut Tokenizer| {
+            encode_input(
+                EncodingInput::Framed {
+                    prefix: "p p".to_string(),
+                    head: "h h".to_string(),
+                    document: " d d d d e".to_string(),
+                    suffix: "s".to_string(),
+                },
+                truncate,
+                direction,
+                max_input_length,
+                0,
+                None,
+                None,
+                None,
+                tokenizer,
+            )
+            .map(|encoding| encoding.input_ids)
+        };
+
+        // Everything fits: the parts are concatenated in order
+        assert_eq!(
+            encode(true, TruncationDirection::Right, 10, &mut tokenizer).unwrap(),
+            vec![0, 0, 1, 1, 2, 2, 2, 2, 3, 4]
+        );
+
+        // The document gets the 3 tokens the framing leaves, whatever the direction
+        assert_eq!(
+            encode(true, TruncationDirection::Right, 8, &mut tokenizer).unwrap(),
+            vec![0, 0, 1, 1, 2, 2, 2, 4]
+        );
+        assert_eq!(
+            encode(true, TruncationDirection::Left, 8, &mut tokenizer).unwrap(),
+            vec![0, 0, 1, 1, 2, 2, 3, 4]
+        );
+
+        // The framing alone fills the window: nothing is left for the document
+        let err = encode(true, TruncationDirection::Right, 5, &mut tokenizer).unwrap_err();
+        assert!(
+            matches!(&err, TextEmbeddingsError::Validation(m) if m.contains("leaving no room")),
+            "{err:?}"
+        );
+
+        // Without truncation a too long input is still rejected
+        assert!(matches!(
+            encode(false, TruncationDirection::Right, 8, &mut tokenizer),
+            Err(TextEmbeddingsError::Validation(_))
+        ));
     }
 }

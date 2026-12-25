@@ -160,6 +160,8 @@ pub fn download_artifacts(
 
     api_repo.get("config.json")?;
     api_repo.get("tokenizer.json")?;
+    // Optional: the head config of a Sentence Transformers `LogitScore` cross-encoder
+    let _ = api_repo.get("1_LogitScore/config.json");
 
     let model_files = match download_safetensors(&api_repo) {
         Ok(p) => p,

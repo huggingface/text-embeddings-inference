@@ -274,6 +274,17 @@ impl TextEmbeddingsService {
             EncodingInput::Single(s) => s.chars().count(),
             EncodingInput::Dual(s1, s2) => s1.chars().count() + s2.chars().count(),
             EncodingInput::Ids(_) => unreachable!(),
+            EncodingInput::Framed {
+                prefix,
+                head,
+                document,
+                suffix,
+            } => {
+                prefix.chars().count()
+                    + head.chars().count()
+                    + document.chars().count()
+                    + suffix.chars().count()
+            }
         };
 
         let response = self
@@ -924,7 +935,7 @@ impl grpc::rerank_server::Rerank for TextEmbeddingsService {
 
             let response = infer
                 .predict(
-                    (query, text),
+                    crate::rerank_input(query, text),
                     truncate,
                     truncation_direction,
                     raw_scores,
@@ -1102,7 +1113,7 @@ impl grpc::rerank_server::Rerank for TextEmbeddingsService {
                                  permit: OwnedSemaphorePermit| async move {
             let response = infer
                 .predict(
-                    (query, text.clone()),
+                    crate::rerank_input(query, text.clone()),
                     truncate,
                     truncation_direction,
                     raw_scores,

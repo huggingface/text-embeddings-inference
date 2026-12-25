@@ -34,6 +34,33 @@ pub struct Qwen3Config {
     pub use_bidirectional_attention: Option<bool>,
     #[serde(default)]
     pub num_labels: Option<usize>,
+    /// `(true_token_id, false_token_id)` of a sentence-transformers `LogitScore`
+    /// cross-encoder (e.g. Qwen3-Reranker), set by the backend from
+    /// `1_LogitScore/config.json`; never read from `config.json`.
+    #[serde(skip)]
+    pub logit_score_ids: Option<(u32, u32)>,
+}
+
+/// A `LogitScore` cross-encoder scores `logit[true] - logit[false]` at the last
+/// token. That is one row of the LM head, `W[true] - W[false]`, applied as a
+/// `[1, hidden]` projection before LastToken pooling: no full vocabulary head is kept.
+pub(crate) fn logit_score_projection(
+    vb: &VarBuilder,
+    config: &Qwen3Config,
+    model_prefix: &str,
+) -> Result<Option<Linear>> {
+    let Some((true_id, false_id)) = config.logit_score_ids else {
+        return Ok(None);
+    };
+    let lm_head = if vb.contains_tensor("lm_head.weight") {
+        vb.get((config.vocab_size, config.hidden_size), "lm_head.weight")?
+    } else {
+        // tie_word_embeddings: the LM head is the input embedding matrix
+        vb.pp(format!("{model_prefix}embed_tokens"))
+            .get((config.vocab_size, config.hidden_size), "weight")?
+    };
+    let weight = (lm_head.i(true_id as usize)? - lm_head.i(false_id as usize)?)?.unsqueeze(0)?;
+    Ok(Some(Linear::new(weight, None, None)))
 }
 
 struct Qwen3Attention {
@@ -408,6 +435,8 @@ pub struct Qwen3Model {
 impl Qwen3Model {
     pub fn load(vb: VarBuilder, config: &Qwen3Config, model_type: ModelType) -> Result<Self> {
         let pool = match model_type {
+            // Only a `LogitScore` cross-encoder (Qwen3-Reranker) is a Qwen3 classifier.
+            ModelType::Classifier if config.logit_score_ids.is_some() => Pool::LastToken,
             ModelType::Classifier => {
                 candle::bail!("`classifier` model type is not supported for Qwen3")
             }
@@ -438,7 +467,9 @@ impl Qwen3Model {
             config.rms_norm_eps,
         )?;
 
-        let projection = if let Some(num_labels) = config.num_labels {
+        let projection = if let Some(score) = logit_score_projection(&vb, config, model_prefix)? {
+            Some(score)
+        } else if let Some(num_labels) = config.num_labels {
             if vb.contains_tensor("linear.weight") {
                 let projection_weight =
                     vb.get((num_labels, config.hidden_size), "linear.weight")?;
@@ -760,5 +791,10 @@ impl Model for Qwen3Model {
 
     fn embed(&self, batch: Batch) -> Result<(Option<Tensor>, Option<Tensor>)> {
         self.forward(batch)
+    }
+
+    fn predict(&self, batch: Batch) -> Result<Tensor> {
+        let (pooled, _raw) = self.forward(batch)?;
+        pooled.ok_or_else(|| candle::Error::Msg("predict produced no pooled output".to_string()))
     }
 }

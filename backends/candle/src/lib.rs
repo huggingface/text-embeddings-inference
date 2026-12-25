@@ -230,9 +230,31 @@ impl CandleBackend {
             }
         }
 
-        let config: Config = serde_json::from_value(config_value)
+        let mut config: Config = serde_json::from_value(config_value)
             .context("Model is not supported")
             .map_err(|err| BackendError::Start(format!("{err:?}")))?;
+
+        // sentence-transformers `LogitScore` cross-encoders (Qwen3-Reranker): the score
+        // is `logit[true_token_id] - logit[false_token_id]` at the last token.
+        if let (Config::Qwen3(ref mut qwen3), ModelType::Classifier) = (&mut config, &model_type) {
+            let path = model_path.join("1_LogitScore/config.json");
+            let raw = std::fs::read_to_string(&path)
+                .context("A Qwen3 classifier needs `1_LogitScore/config.json`")
+                .map_err(|err| BackendError::Start(format!("{err:?}")))?;
+            let value: serde_json::Value = serde_json::from_str(&raw)
+                .context("Unable to parse `1_LogitScore/config.json`")
+                .map_err(|err| BackendError::Start(format!("{err:?}")))?;
+            let id = |key: &str| value.get(key).and_then(|v| v.as_u64()).map(|v| v as u32);
+            match (id("true_token_id"), id("false_token_id")) {
+                (Some(t), Some(f)) => qwen3.logit_score_ids = Some((t, f)),
+                _ => {
+                    return Err(BackendError::Start(
+                        "`1_LogitScore/config.json` needs `true_token_id` and `false_token_id`"
+                            .to_string(),
+                    ))
+                }
+            }
+        }
 
         // Get candle device
         let device = if candle::utils::cuda_is_available() {

@@ -30,7 +30,7 @@ use text_embeddings_backend::{DType, OtlpProtocol, Pool};
 use text_embeddings_core::download::{download_artifacts, ST_CONFIG_NAMES};
 use text_embeddings_core::infer::Infer;
 use text_embeddings_core::queue::Queue;
-use text_embeddings_core::tokenization::Tokenization;
+use text_embeddings_core::tokenization::{EncodingInput, Tokenization};
 use text_embeddings_core::TextEmbeddingsError;
 use tokenizers::processors::sequence::Sequence;
 use tokenizers::processors::template::TemplateProcessing;
@@ -38,6 +38,109 @@ use tokenizers::{PostProcessorWrapper, Tokenizer};
 use tracing::Span;
 
 pub use logging::init_logging;
+
+/// A sentence-transformers `CrossEncoder` whose head is `LogitScore` (Qwen3-Reranker):
+/// a causal LM scored by `logit[yes] - logit[no]` at the last token of a chat prompt.
+/// When set, `/rerank` formats every (query, text) pair into that prompt.
+pub static LOGIT_SCORE_PROMPT: std::sync::OnceLock<LogitScorePrompt> = std::sync::OnceLock::new();
+
+#[derive(Debug, Clone)]
+pub struct LogitScorePrompt {
+    pub instruction: String,
+}
+
+const LOGIT_SCORE_PREFIX: &str = "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n<|im_start|>user\n";
+const LOGIT_SCORE_SUFFIX: &str = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+
+/// The `chat_template.jinja` the Qwen3-Reranker models ship (sha256 6f682162…). The
+/// prefix and suffix above are what it renders around `<Instruct>/<Query>/<Document>`;
+/// any other template refuses to start, since it is not rendered but reproduced.
+const QWEN3_RERANKER_CHAT_TEMPLATE: &str = r#"{%- set instruction = messages | selectattr("role", "eq", "system") | map(attribute="content") | first | default("Given a web search query, retrieve relevant passages that answer the query") -%}
+{%- set query_text = messages | selectattr("role", "eq", "query") | map(attribute="content") | first -%}
+{%- set document_text = messages | selectattr("role", "eq", "document") | map(attribute="content") | first -%}
+<|im_start|>system
+Judge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be "yes" or "no".<|im_end|>
+<|im_start|>user
+<Instruct>: {{ instruction }}
+<Query>: {{ query_text }}
+<Document>: {{ document_text }}<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+
+"#;
+
+impl LogitScorePrompt {
+    /// The prompt as a framed input: prefix, `<Instruct>/<Query>/<Document>:` head, the
+    /// document, suffix. Only the document is ever truncated, so the assistant turn the
+    /// score is read at always stays in the window (Qwen's reference tokenizes the prefix
+    /// and suffix apart and cuts the body to the remaining budget). The head ends at
+    /// `<Document>:` and the document starts with its space, so the byte-level
+    /// pre-tokenizer splits exactly where the reference's single string does.
+    pub fn framed(&self, query: &str, document: &str) -> EncodingInput {
+        EncodingInput::Framed {
+            prefix: LOGIT_SCORE_PREFIX.to_string(),
+            head: format!(
+                "<Instruct>: {}\n<Query>: {query}\n<Document>:",
+                self.instruction
+            ),
+            document: format!(" {document}"),
+            suffix: LOGIT_SCORE_SUFFIX.to_string(),
+        }
+    }
+}
+
+/// The input of one (query, text) pair of a rerank request: the framed prompt for a
+/// `LogitScore` cross-encoder, the plain pair for every other reranker.
+pub(crate) fn rerank_input(query: String, text: String) -> EncodingInput {
+    match LOGIT_SCORE_PROMPT.get() {
+        Some(prompt) => prompt.framed(&query, &text),
+        None => (query, text).into(),
+    }
+}
+
+/// `modules.json` names a sentence-transformers `LogitScore` module.
+fn is_logit_score_cross_encoder(model_root: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(model_root.join("modules.json")) else {
+        return false;
+    };
+    let Ok(modules) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) else {
+        return false;
+    };
+    modules.iter().any(|m| {
+        m.get("type")
+            .and_then(|t| t.as_str())
+            .is_some_and(|t| t.ends_with("LogitScore"))
+    })
+}
+
+/// The Qwen3-Reranker prompt, only for the exact template it ships: anything else
+/// refuses to start rather than score with a prompt the model was not trained on.
+fn logit_score_prompt(model_root: &Path) -> Result<LogitScorePrompt> {
+    let template = fs::read_to_string(model_root.join("chat_template.jinja"))
+        .context("a LogitScore cross-encoder needs `chat_template.jinja`")?;
+    // Whole-text identity (trailing whitespace aside), not a few substrings: the template
+    // is not rendered, so anything that differs would be scored with the wrong prompt.
+    if template.trim_end() != QWEN3_RERANKER_CHAT_TEMPLATE.trim_end() {
+        return Err(anyhow!(
+            "unsupported LogitScore chat template: `chat_template.jinja` is not the Qwen3-Reranker template (sha256 6f682162…), the only one implemented"
+        ));
+    }
+    let instruction = fs::read_to_string(model_root.join("config_sentence_transformers.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| {
+            v.pointer("/prompts/query")
+                .and_then(|p| p.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| {
+            "Given a web search query, retrieve relevant passages that answer the query".to_string()
+        });
+    Ok(LogitScorePrompt { instruction })
+}
 
 const USER_AGENT_NAME: &str = "text-embeddings-inference";
 const USER_AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -126,6 +229,30 @@ pub async fn run(
 
     // Info model type
     let model_type = match &backend_model_type {
+        text_embeddings_backend::ModelType::Classifier
+            if is_logit_score_cross_encoder(&model_root) =>
+        {
+            // One score per (query, text): served as a reranker, whatever `config.json`
+            // says about labels (a LogitScore head has exactly one output).
+            if let Some(id2label) = &config.id2label {
+                if id2label.len() != 1 {
+                    return Err(anyhow!(
+                        "a LogitScore cross-encoder has one output, but `config.json` lists {} labels",
+                        id2label.len()
+                    ));
+                }
+            }
+            let prompt = logit_score_prompt(&model_root)?;
+            tracing::info!(
+                "LogitScore cross-encoder: reranking with instruction {:?}",
+                prompt.instruction
+            );
+            let _ = LOGIT_SCORE_PROMPT.set(prompt);
+            ModelType::Reranker(ClassifierModel {
+                id2label: HashMap::from([("0".to_string(), "yes".to_string())]),
+                label2id: HashMap::from([("yes".to_string(), 0)]),
+            })
+        }
         text_embeddings_backend::ModelType::Classifier => {
             let id2label = config
                 .id2label
@@ -449,6 +576,13 @@ fn get_backend_model_type(
             }
             return Ok(text_embeddings_backend::ModelType::Classifier);
         }
+    }
+
+    if is_logit_score_cross_encoder(model_root) {
+        if pooling.is_some() {
+            tracing::warn!("`--pooling` arg is set but model is a LogitScore cross-encoder. Ignoring `--pooling` arg.");
+        }
+        return Ok(text_embeddings_backend::ModelType::Classifier);
     }
 
     if Some(text_embeddings_backend::Pool::Splade) == pooling {

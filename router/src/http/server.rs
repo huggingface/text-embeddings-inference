@@ -347,9 +347,11 @@ async fn rerank(
     let rerank_inner = move |query: String, text: String, truncate: bool, infer: Infer| async move {
         let permit = infer.try_acquire_permit().map_err(ErrorResponse::from)?;
 
+        // A LogitScore cross-encoder (Qwen3-Reranker) scores one chat prompt per pair;
+        // framed, so truncation only ever shortens the document.
         let response = infer
             .predict(
-                (query, text),
+                crate::rerank_input(query, text),
                 truncate,
                 req.truncation_direction.into(),
                 req.raw_scores,
