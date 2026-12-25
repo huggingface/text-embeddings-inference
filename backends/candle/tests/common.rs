@@ -107,12 +107,17 @@ pub fn sort_embeddings(embeddings: Embeddings) -> (Vec<Vec<f32>>, Vec<Vec<f32>>)
 #[derive(Deserialize, PartialEq)]
 enum ModuleType {
     #[serde(rename = "sentence_transformers.models.Dense")]
+    #[serde(alias = "sentence_transformers.base.modules.dense.Dense")]
     Dense,
     #[serde(rename = "sentence_transformers.models.Normalize")]
+    #[serde(alias = "sentence_transformers.base.modules.normalize.Normalize")]
+    #[serde(alias = "sentence_transformers.sentence_transformer.modules.normalize.Normalize")]
     Normalize,
     #[serde(rename = "sentence_transformers.models.Pooling")]
+    #[serde(alias = "sentence_transformers.sentence_transformer.modules.pooling.Pooling")]
     Pooling,
     #[serde(rename = "sentence_transformers.models.Transformer")]
+    #[serde(alias = "sentence_transformers.base.modules.transformer.Transformer")]
     Transformer,
 }
 
@@ -290,14 +295,14 @@ pub fn load_tokenizer(model_root: &Path) -> Result<Tokenizer> {
             m.set_prepend_scheme(PrependScheme::First);
             tokenizer.with_pre_tokenizer(Some(PreTokenizerWrapper::Metaspace(m)));
         } else if let PreTokenizerWrapper::Sequence(s) = pre_tokenizer {
-            let pre_tokenizers = s.get_pre_tokenizers();
+            let pre_tokenizers: Vec<_> = s.clone().into_iter().collect();
             // Check if we have a Metaspace pre tokenizer in the sequence
             let has_metaspace = pre_tokenizers
                 .iter()
                 .any(|t| matches!(t, PreTokenizerWrapper::Metaspace(_)));
 
             if has_metaspace {
-                let mut new_pre_tokenizers = Vec::with_capacity(s.get_pre_tokenizers().len());
+                let mut new_pre_tokenizers = Vec::with_capacity(pre_tokenizers.len());
 
                 for pre_tokenizer in pre_tokenizers {
                     if let PreTokenizerWrapper::WhitespaceSplit(_) = pre_tokenizer {
@@ -353,4 +358,114 @@ pub fn batch(encodings: Vec<Encoding>, pooled_indices: Vec<u32>, raw_indices: Ve
         pooled_indices,
         raw_indices,
     }
+}
+
+/// Check raw and pooled row selection against standalone inference with left padding.
+#[allow(dead_code)]
+pub fn assert_raw_batch_matches_single(
+    backend: &impl text_embeddings_backend_core::Backend,
+    tokenizer: &Tokenizer,
+) -> Result<()> {
+    let encodings: Vec<_> = ["Hi", "What is Deep Learning?", "Deep Learning is..."]
+        .into_iter()
+        .map(|text| tokenizer.encode(text, true).unwrap())
+        .collect();
+    let raw_single = encodings
+        .iter()
+        .map(|e| backend.embed(batch(vec![e.clone()], vec![], vec![0])))
+        .collect::<Result<Vec<_>, _>>()?;
+    let pooled_single = encodings
+        .iter()
+        .map(|e| backend.embed(batch(vec![e.clone()], vec![0], vec![])))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    for (rows, pooled, raw) in [
+        ([0, 1, 2], vec![], vec![0, 1, 2]),
+        ([1, 0, 2], vec![], vec![0, 1, 2]),
+        ([0, 0, 0], vec![], vec![0, 1, 2]),
+        ([0, 1, 2], vec![1], vec![0, 2]),
+        ([1, 0, 2], vec![0, 2], vec![1]),
+        ([0, 0, 0], vec![0, 2], vec![1]),
+    ] {
+        let actual = backend.embed(batch(
+            rows.iter().map(|&i| encodings[i].clone()).collect(),
+            pooled.clone(),
+            raw.clone(),
+        ))?;
+        for index in raw {
+            let Embedding::All(actual) = &actual[&(index as usize)] else {
+                panic!("Expected raw token embeddings for row {index}");
+            };
+            let Embedding::All(expected) = &raw_single[rows[index as usize]][&0] else {
+                panic!("Expected raw token embeddings for the single input");
+            };
+            assert_eq!(
+                SnapshotEmbeddings::from(actual.clone()),
+                SnapshotEmbeddings::from(expected.clone())
+            );
+        }
+        for index in pooled {
+            let Embedding::Pooled(actual) = &actual[&(index as usize)] else {
+                panic!("Expected a pooled embedding for row {index}");
+            };
+            let Embedding::Pooled(expected) = &pooled_single[rows[index as usize]][&0] else {
+                panic!("Expected a pooled embedding for the single input");
+            };
+            assert_eq!(
+                SnapshotEmbeddings::from(vec![actual.clone()]),
+                SnapshotEmbeddings::from(vec![expected.clone()])
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Padding must not contribute to SPLADE max pooling, including selected batch rows.
+#[allow(dead_code)]
+pub fn assert_splade_batch_matches_single(
+    backend: &impl text_embeddings_backend_core::Backend,
+    tokenizer: &Tokenizer,
+) -> Result<()> {
+    let short = tokenizer.encode("What is Deep Learning?", true).unwrap();
+    let long = tokenizer.encode(
+        "Deep Learning is a subset of machine learning based on neural networks with many layers.",
+        true,
+    ).unwrap();
+    assert!(short.len() < long.len());
+    let encodings = [short, long];
+    let single = encodings
+        .iter()
+        .map(|encoding| backend.embed(batch(vec![encoding.clone()], vec![0], vec![])))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    for (rows, pooled, raw) in [
+        ([0, 1], vec![0, 1], vec![]),
+        ([1, 0], vec![0, 1], vec![]),
+        ([0, 0], vec![0, 1], vec![]),
+        ([0, 1], vec![0], vec![1]),
+        ([1, 0], vec![1], vec![0]),
+    ] {
+        let actual = backend.embed(batch(
+            rows.iter().map(|&i| encodings[i].clone()).collect(),
+            pooled.clone(),
+            raw,
+        ))?;
+        for index in pooled {
+            let Embedding::Pooled(actual) = &actual[&(index as usize)] else {
+                panic!("Expected a pooled embedding for row {index}");
+            };
+            let Embedding::Pooled(expected) = &single[rows[index as usize]][&0] else {
+                panic!("Expected a pooled embedding for the single input");
+            };
+            assert_eq!(actual.len(), expected.len());
+            assert!(actual.iter().chain(expected).all(|v| v.is_finite()));
+            let max_diff = actual
+                .iter()
+                .zip(expected)
+                .map(|(a, e)| (a - e).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(max_diff < 1e-4, "row {index} max abs difference {max_diff}");
+        }
+    }
+    Ok(())
 }
