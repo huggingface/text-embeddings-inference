@@ -137,7 +137,7 @@ impl Qwen3Attention {
     pub fn forward(
         &self,
         hidden_states: &Tensor,
-        attention_bias: Option<&Tensor>,
+        attention_bias: &Qwen3AttentionBias,
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor> {
@@ -204,70 +204,217 @@ impl Qwen3Attention {
             v
         };
 
-        #[allow(unused_variables)]
-        let context_layer = if let (Device::Cuda(_), Some(cublaslt)) =
-            (device, get_cublas_lt_wrapper())
-        {
-            #[cfg(feature = "cuda")]
-            {
-                let (batch_size, _, seq_len, _) = k.shape().dims4()?;
-                let q = q.flatten(0, 1)?;
-                let k = k.flatten(0, 1)?;
-                let v = v.flatten(0, 1)?;
-                let attention_bias = attention_bias.map(|mask| mask.flatten(0, 1)).transpose()?;
+        let (batch_size, _, seq_len, _) = k.shape().dims4()?;
+        let cublaslt = match device {
+            Device::Cuda(_) => get_cublas_lt_wrapper(),
+            _ => None,
+        };
 
-                let beta = match attention_bias.is_some() {
-                    true => Some(1.0),
-                    false => None,
-                };
+        // NOTE: The attention scores are `(batch_size, num_heads, seq_len, seq_len)`, which for
+        // long sequences is far larger than the weights (4 GiB per tensor in half precision for
+        // 8192 tokens and 32 heads), so the queries are processed in chunks of rows and only
+        // `(batch_size, num_heads, rows, keys)` is alive at any time. With a causal mask the rows
+        // of a chunk can't attend to the keys after the chunk, so those keys are left out too.
+        let mut chunks = Vec::with_capacity(attention_bias.chunks.len());
+        for chunk in &attention_bias.chunks {
+            let rows = chunk.end - chunk.start;
+            let q = q.narrow(2, chunk.start, rows)?;
+            let k = k.narrow(2, 0, chunk.keys)?;
+            let v = v.narrow(2, 0, chunk.keys)?;
 
-                let attention_scores = cublaslt.batch_matmul(
-                    &k,
-                    &q,
-                    attention_bias.as_ref(),
-                    Some(self.softmax_scale as f32),
-                    beta,
-                    None,
-                    None,
-                )?;
-                let attention_probs = candle_nn::ops::softmax_last_dim(&attention_scores)?;
+            // `(batch_size, num_heads, rows, keys)` or `None` when nothing is masked
+            let bias = chunk
+                .bias
+                .as_ref()
+                .map(|bias| {
+                    bias.broadcast_as((batch_size, self.num_attention_heads, rows, chunk.keys))?
+                        .contiguous()
+                })
+                .transpose()?;
 
-                let context_layer = cublaslt.batch_matmul(
-                    &v.t()?.contiguous()?,
-                    &attention_probs,
-                    Some(&q),
-                    None,
-                    None,
-                    None,
-                    None,
-                )?;
+            #[allow(unused_variables)]
+            let context_layer = if let Some(cublaslt) = cublaslt {
+                #[cfg(feature = "cuda")]
+                {
+                    let q = q.contiguous()?.flatten(0, 1)?;
+                    let k = k.contiguous()?.flatten(0, 1)?;
+                    let v = v.contiguous()?.flatten(0, 1)?;
+                    let bias = bias.map(|bias| bias.flatten(0, 1)).transpose()?;
 
-                context_layer.reshape((
-                    batch_size,
-                    self.num_attention_heads,
-                    seq_len,
-                    self.attention_head_size,
-                ))
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                candle::bail!("`cuda` feature is not enabled")
-            }
-        } else {
-            let attn_weights = q.matmul(&k.t()?)?;
-            let mut attn_weights = (attn_weights * self.softmax_scale)?;
+                    let beta = match bias.is_some() {
+                        true => Some(1.0),
+                        false => None,
+                    };
 
-            if let Some(attention_bias) = attention_bias {
-                attn_weights = attn_weights.add(attention_bias)?;
-            }
+                    let attention_scores = cublaslt.batch_matmul(
+                        &k,
+                        &q,
+                        bias.as_ref(),
+                        Some(self.softmax_scale as f32),
+                        beta,
+                        None,
+                        None,
+                    )?;
+                    drop(bias);
 
-            let attn_weights = candle_nn::ops::softmax_last_dim(&attn_weights)?;
-            attn_weights.matmul(&v.contiguous()?)
-        }?;
+                    let attention_probs = candle_nn::ops::softmax_last_dim(&attention_scores)?;
+                    drop(attention_scores);
+
+                    let context_layer = cublaslt.batch_matmul(
+                        &v.t()?.contiguous()?,
+                        &attention_probs,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )?;
+
+                    context_layer.reshape((
+                        batch_size,
+                        self.num_attention_heads,
+                        rows,
+                        self.attention_head_size,
+                    ))
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    candle::bail!("`cuda` feature is not enabled")
+                }
+            } else {
+                let attn_weights = q.contiguous()?.matmul(&k.t()?.contiguous()?)?;
+                let mut attn_weights = (attn_weights * self.softmax_scale)?;
+
+                if let Some(bias) = bias {
+                    attn_weights = attn_weights.add(&bias)?;
+                }
+
+                let attn_weights = candle_nn::ops::softmax_last_dim(&attn_weights)?;
+                attn_weights.matmul(&v.contiguous()?)
+            }?;
+
+            chunks.push(context_layer);
+        }
+
+        let context_layer = match chunks.len() {
+            1 => chunks.remove(0),
+            _ => Tensor::cat(&chunks, 2)?,
+        };
+        debug_assert_eq!(context_layer.dim(2)?, seq_len);
 
         let context_layer = context_layer.transpose(1, 2)?.flatten_from(D::Minus2)?;
 
         self.o_proj.forward(&context_layer)
+    }
+}
+
+/// Upper bound in bytes for one chunk of attention scores, i.e. for a tensor of shape
+/// `(batch_size, num_heads, rows, keys)`; can be set with `ATTENTION_CHUNK_SIZE_MB`.
+///
+/// Up to three tensors of this size are alive while a chunk is computed (the bias, the scores
+/// and the probabilities).
+fn attention_chunk_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("ATTENTION_CHUNK_SIZE_MB")
+            .ok()
+            .and_then(|mb| mb.parse::<usize>().ok())
+            .filter(|mb| *mb > 0)
+            .unwrap_or(512)
+            * 1024
+            * 1024
+    })
+}
+
+/// The rows `start..end` of the queries, that attend to the keys `0..keys`
+struct Qwen3AttentionBiasChunk {
+    start: usize,
+    end: usize,
+    keys: usize,
+    /// `(batch_size | 1, 1, end - start, keys)`, or `None` when nothing is masked
+    bias: Option<Tensor>,
+}
+
+/// The attention bias, i.e. the padding mask plus the causal mask (unless bidirectional), split
+/// in chunks of query rows so that it's never held as `(batch_size, num_heads, seq_len, seq_len)`
+pub(crate) struct Qwen3AttentionBias {
+    chunks: Vec<Qwen3AttentionBiasChunk>,
+}
+
+impl Qwen3AttentionBias {
+    /// * `padding_bias` - `(batch_size, 1, 1, seq_len)` with `-inf` on the (left) padding, if any
+    /// * `max_padding` - the longest padding in the batch
+    /// * `chunk_bytes` - upper bound for `batch_size * num_heads * rows * keys * dtype.size`
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        padding_bias: Option<&Tensor>,
+        causal: bool,
+        batch_size: usize,
+        num_heads: usize,
+        seq_len: usize,
+        max_padding: usize,
+        chunk_bytes: usize,
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Self> {
+        let min_value = match dtype {
+            DType::F32 => f32::MIN,
+            _ => -65504.0, // f16 minimum value
+        };
+
+        let row_bytes = batch_size * num_heads * seq_len * dtype.size_in_bytes();
+        let max_rows = (chunk_bytes / row_bytes.max(1)).clamp(1, seq_len.max(1));
+
+        let mut chunks = Vec::with_capacity(seq_len.div_ceil(max_rows));
+        let mut start = 0;
+        while start < seq_len {
+            let end = (start + max_rows).min(seq_len);
+            let rows = end - start;
+
+            // NOTE: With a causal mask the keys after the last row of the chunk are masked for
+            // every row, so they are left out. A row within the (left) padding only has masked
+            // keys before it, and attends to the tokens that follow instead, as it does when the
+            // mask is applied in full; so the first token of every sequence is kept for the
+            // softmax of those rows to stay finite. The outputs for the padding are never read.
+            let keys = match causal {
+                true => end.max((max_padding + 1).min(seq_len)),
+                false => seq_len,
+            };
+
+            let causal_bias = if causal {
+                let row_ids =
+                    Tensor::arange(start as u32, end as u32, device)?.reshape((rows, 1))?;
+                let key_ids = Tensor::arange(0u32, keys as u32, device)?.reshape((1, keys))?;
+                let bias = key_ids
+                    .broadcast_gt(&row_ids)?
+                    .to_dtype(DType::F32)?
+                    .affine(min_value as f64, 0.)?
+                    .to_dtype(dtype)?;
+                Some(bias.reshape((1, 1, rows, keys))?)
+            } else {
+                None
+            };
+
+            let padding_bias = padding_bias
+                .map(|bias| bias.narrow(D::Minus1, 0, keys))
+                .transpose()?;
+
+            let bias = match (padding_bias, causal_bias) {
+                (Some(padding), Some(causal)) => Some(padding.broadcast_add(&causal)?),
+                (Some(padding), None) => Some(padding),
+                (None, causal) => causal,
+            };
+
+            chunks.push(Qwen3AttentionBiasChunk {
+                start,
+                end,
+                keys,
+                bias,
+            });
+            start = end;
+        }
+
+        Ok(Self { chunks })
     }
 }
 
@@ -360,7 +507,7 @@ impl Qwen3Layer {
     pub fn forward(
         &self,
         hidden_states: &Tensor,
-        attention_bias: Option<&Tensor>,
+        attention_bias: &Qwen3AttentionBias,
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor> {
@@ -488,33 +635,6 @@ impl Qwen3Model {
         })
     }
 
-    fn get_causal_attention_bias(&self, attention_bias: Tensor) -> Result<Tensor> {
-        let (bs, _, _, seq_len) = attention_bias.dims4()?;
-
-        let mask: Vec<u8> = (0..seq_len)
-            .flat_map(|i| (0..seq_len).map(move |j| (j > i) as u8))
-            .collect();
-
-        let device = attention_bias.device();
-        let causal_mask = Tensor::from_slice(&mask, (seq_len, seq_len), device)?;
-
-        let min_value = match self.dtype {
-            DType::F32 => f32::MIN,
-            _ => -65504.0, // f16 minimum value
-        };
-
-        // NOTE: The causal mask is built once as `(seq_len, seq_len)` and broadcast over the batch
-        // and heads, so that the returned bias is the only full-size tensor allocated here
-        let negatives =
-            Tensor::full(min_value, (seq_len, seq_len), device)?.to_dtype(self.dtype)?;
-        let zeros = Tensor::zeros((seq_len, seq_len), self.dtype, device)?;
-        let causal_mask = causal_mask.where_cond(&negatives, &zeros)?;
-
-        attention_bias
-            .broadcast_as((bs, self.num_attention_heads, seq_len, seq_len))?
-            .broadcast_add(&causal_mask)
-    }
-
     pub fn forward(&self, batch: Batch) -> Result<(Option<Tensor>, Option<Tensor>)> {
         let _enter = self.span.enter();
 
@@ -584,37 +704,27 @@ impl Qwen3Model {
             )?;
             let input_lengths = vec![batch.input_ids.len()];
 
-            let seq_len = batch.input_ids.len();
-            // Create attention bias for causal masking even for single sequences
-            let attention_bias = Tensor::zeros((1, 1, 1, seq_len), self.dtype, &self.device)?;
-
-            (input_ids, position_ids, input_lengths, Some(attention_bias))
+            (input_ids, position_ids, input_lengths, None)
         };
 
-        // NOTE: Up to here the attention bias has shape `(batch_size, 1, 1, max_length)`, and it's
-        // only expanded to `(batch_size, num_heads, max_length, max_length)` below
-        let attention_bias = if self.use_bidirectional_attention {
-            // Broadcast once instead of at every layer
-            attention_bias
-                .map(|attn_bias| {
-                    attn_bias
-                        .broadcast_as((
-                            batch_size,
-                            self.num_attention_heads,
-                            max_length,
-                            max_length,
-                        ))?
-                        .contiguous()
-                })
-                .transpose()?
-        } else {
-            // Equal-length batches have no padding bias but still need a causal mask.
-            let attn_bias = match attention_bias {
-                Some(attn_bias) => attn_bias,
-                None => Tensor::zeros((batch_size, 1, 1, max_length), self.dtype, &self.device)?,
-            };
-            Some(self.get_causal_attention_bias(attn_bias)?)
-        };
+        // NOTE: The attention bias has shape `(batch_size, 1, 1, max_length)`, and it's never
+        // expanded to `(batch_size, num_heads, max_length, max_length)` but in chunks of rows
+        let max_padding = input_lengths
+            .iter()
+            .map(|length| max_length - length)
+            .max()
+            .unwrap_or(0);
+        let attention_bias = Qwen3AttentionBias::new(
+            attention_bias.as_ref(),
+            !self.use_bidirectional_attention,
+            batch_size,
+            self.num_attention_heads,
+            max_length,
+            max_padding,
+            attention_chunk_bytes(),
+            self.dtype,
+            &self.device,
+        )?;
 
         let mut hidden_states = self.embeddings.forward(&input_ids)?;
 
@@ -631,7 +741,7 @@ impl Qwen3Model {
         let sin = sin.reshape((batch_size, 1, max_length, self.rotary_dim))?;
 
         for layer in &self.layers {
-            hidden_states = layer.forward(&hidden_states, attention_bias.as_ref(), &cos, &sin)?;
+            hidden_states = layer.forward(&hidden_states, &attention_bias, &cos, &sin)?;
         }
 
         let (outputs, _) = self.norm.forward(&hidden_states, None)?;
@@ -760,5 +870,206 @@ impl Model for Qwen3Model {
 
     fn embed(&self, batch: Batch) -> Result<(Option<Tensor>, Option<Tensor>)> {
         self.forward(batch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const HIDDEN: usize = 32;
+    const HEADS: usize = 4;
+    const KV_HEADS: usize = 2;
+    const HEAD_DIM: usize = 8;
+
+    fn attention(device: &Device) -> Result<Qwen3Attention> {
+        let config: Qwen3Config = serde_json::from_value(serde_json::json!({
+            "attention_bias": false,
+            "vocab_size": 16,
+            "head_dim": HEAD_DIM,
+            "hidden_size": HIDDEN,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": HEADS,
+            "num_key_value_heads": KV_HEADS,
+            "hidden_act": "silu",
+            "max_position_embeddings": 64,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "use_sliding_window": false,
+            "eos_token_id": 0,
+        }))
+        .map_err(candle::Error::wrap)?;
+
+        let mut tensors = HashMap::new();
+        for (name, shape) in [
+            ("q_proj.weight", (HEADS * HEAD_DIM, HIDDEN)),
+            ("k_proj.weight", (KV_HEADS * HEAD_DIM, HIDDEN)),
+            ("v_proj.weight", (KV_HEADS * HEAD_DIM, HIDDEN)),
+            ("o_proj.weight", (HIDDEN, HEADS * HEAD_DIM)),
+        ] {
+            tensors.insert(name.to_string(), Tensor::randn(0f32, 1f32, shape, device)?);
+        }
+        for name in ["q_norm.weight", "k_norm.weight"] {
+            tensors.insert(
+                name.to_string(),
+                Tensor::ones(HEAD_DIM, DType::F32, device)?,
+            );
+        }
+
+        Qwen3Attention::load(
+            VarBuilder::from_tensors(tensors, DType::F32, device),
+            &config,
+        )
+    }
+
+    /// The attention as it's computed without chunks, with the mask applied in full, for the
+    /// sequences left padded by `paddings`; returns the outputs of every sequence without padding
+    fn forward(
+        attention: &Qwen3Attention,
+        hidden_states: &Tensor,
+        paddings: &[usize],
+        causal: bool,
+        chunk_bytes: usize,
+    ) -> Result<(Vec<Tensor>, usize)> {
+        let device = hidden_states.device();
+        let (batch_size, seq_len, _) = hidden_states.dims3()?;
+
+        let padding_bias = if paddings.iter().any(|padding| *padding > 0) {
+            let bias: Vec<f32> = paddings
+                .iter()
+                .flat_map(|padding| {
+                    (0..seq_len).map(move |i| match i < *padding {
+                        true => f32::NEG_INFINITY,
+                        false => 0.,
+                    })
+                })
+                .collect();
+            Some(Tensor::from_vec(bias, (batch_size, 1, 1, seq_len), device)?)
+        } else {
+            None
+        };
+
+        let attention_bias = Qwen3AttentionBias::new(
+            padding_bias.as_ref(),
+            causal,
+            batch_size,
+            HEADS,
+            seq_len,
+            paddings.iter().copied().max().unwrap_or(0),
+            chunk_bytes,
+            DType::F32,
+            device,
+        )?;
+
+        let inv_freqs = get_inv_freqs(HEAD_DIM, 10000., device, None)?;
+        let (cos, sin) = get_cos_sin(seq_len, &inv_freqs, DType::F32, true)?;
+        let position_ids: Vec<u32> = paddings
+            .iter()
+            .flat_map(|padding| (0..seq_len).map(move |i| i.saturating_sub(*padding) as u32))
+            .collect();
+        let position_ids = Tensor::from_vec(position_ids, batch_size * seq_len, device)?;
+        let cos = cos
+            .index_select(&position_ids, 0)?
+            .reshape((batch_size, 1, seq_len, HEAD_DIM))?;
+        let sin = sin
+            .index_select(&position_ids, 0)?
+            .reshape((batch_size, 1, seq_len, HEAD_DIM))?;
+
+        let outputs = attention.forward(hidden_states, &attention_bias, &cos, &sin)?;
+        let outputs = paddings
+            .iter()
+            .enumerate()
+            .map(|(i, padding)| outputs.i((i, *padding..)))
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok((outputs, attention_bias.chunks.len()))
+    }
+
+    fn max_abs_diff(a: &[Tensor], b: &[Tensor]) -> Result<f32> {
+        let mut max = 0f32;
+        for (a, b) in a.iter().zip(b) {
+            let diff = (a - b)?.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+            assert!(diff.is_finite());
+            max = max.max(diff);
+        }
+        Ok(max)
+    }
+
+    #[test]
+    fn test_chunked_attention_matches_full_attention() -> Result<()> {
+        let device = Device::Cpu;
+        let attention = attention(&device)?;
+        let seq_len = 23;
+
+        for paddings in [vec![0], vec![0, 0, 0], vec![0, 5, 22], vec![3, 0, 9, 1]] {
+            let batch_size = paddings.len();
+            let hidden_states = Tensor::randn(0f32, 1f32, (batch_size, seq_len, HIDDEN), &device)?;
+            let row_bytes = batch_size * HEADS * seq_len * DType::F32.size_in_bytes();
+
+            for causal in [true, false] {
+                // One chunk, i.e. every row attends to every key with the mask applied in full
+                let (expected, chunks) =
+                    forward(&attention, &hidden_states, &paddings, causal, usize::MAX)?;
+                assert_eq!(chunks, 1);
+
+                for (rows, expected_chunks) in [(1, 23), (4, 6), (7, 4), (22, 2), (23, 1)] {
+                    let (outputs, chunks) = forward(
+                        &attention,
+                        &hidden_states,
+                        &paddings,
+                        causal,
+                        rows * row_bytes,
+                    )?;
+                    assert_eq!(chunks, expected_chunks);
+                    let diff = max_abs_diff(&outputs, &expected)?;
+                    assert!(
+                        diff < 1e-4,
+                        "{paddings:?} causal={causal} rows={rows}: {diff}"
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_causal_attention_ignores_the_tokens_that_follow() -> Result<()> {
+        let device = Device::Cpu;
+        let attention = attention(&device)?;
+        let (seq_len, prefix) = (23, 11);
+
+        // Equal-length sequences that share a prefix and have no padding, hence no padding bias
+        let shared = Tensor::randn(0f32, 1f32, (1, prefix, HIDDEN), &device)?;
+        let hidden_states = Tensor::cat(
+            &[
+                shared.broadcast_as((2, prefix, HIDDEN))?,
+                Tensor::randn(0f32, 1f32, (2, seq_len - prefix, HIDDEN), &device)?,
+            ],
+            1,
+        )?;
+        let row_bytes = 2 * HEADS * seq_len * DType::F32.size_in_bytes();
+
+        for rows in [4, seq_len] {
+            let (outputs, _) =
+                forward(&attention, &hidden_states, &[0, 0], true, rows * row_bytes)?;
+            let diff = max_abs_diff(
+                &[outputs[0].narrow(0, 0, prefix)?],
+                &[outputs[1].narrow(0, 0, prefix)?],
+            )?;
+            assert!(diff < 1e-4, "rows={rows}: {diff}");
+
+            let (outputs, _) =
+                forward(&attention, &hidden_states, &[0, 0], false, rows * row_bytes)?;
+            let diff = max_abs_diff(
+                &[outputs[0].narrow(0, 0, prefix)?],
+                &[outputs[1].narrow(0, 0, prefix)?],
+            )?;
+            assert!(diff > 1e-3, "bidirectional rows={rows}: {diff}");
+        }
+
+        Ok(())
     }
 }
