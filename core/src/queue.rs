@@ -74,6 +74,20 @@ impl Queue {
             .expect("Queue background task dropped the receiver or the receiver is too behind. This is a bug.");
     }
 
+    /// Append the entries of one request to the queue in one step: no batch can be cut between
+    /// them, so they leave in as few batches as the batch limits allow
+    #[instrument(skip_all)]
+    pub fn append_many(&self, entries: Vec<Entry>) {
+        if entries.is_empty() {
+            return;
+        }
+        // Send append command to the background task managing the state
+        // Unwrap is safe here
+        self.queue_sender
+            .try_send(QueueCommand::AppendMany(entries, Span::current()))
+            .expect("Queue background task dropped the receiver or the receiver is too behind. This is a bug.");
+    }
+
     /// Get the next batch from the queue
     #[instrument(skip(self))]
     pub async fn next_batch(&self) -> Option<NextBatch> {
@@ -116,6 +130,12 @@ fn queue_blocking_task(
                 // handed over to the backend as part of a batch (see `record_batch_dispatched`)
                 let gauge = metrics::gauge!("te_queue_size");
                 gauge.increment(1.0);
+            }
+            QueueCommand::AppendMany(many, span) => {
+                let _span = span.entered();
+                let gauge = metrics::gauge!("te_queue_size");
+                gauge.increment(many.len() as f64);
+                entries.extend(many);
             }
             QueueCommand::NextBatch {
                 response_sender,
@@ -230,6 +250,7 @@ pub type NextBatch = (Vec<Metadata>, Batch);
 #[derive(Debug)]
 enum QueueCommand {
     Append(Box<Entry>, Span),
+    AppendMany(Vec<Entry>, Span),
     NextBatch {
         response_sender: oneshot::Sender<Option<NextBatch>>,
         span: Span,
@@ -366,6 +387,51 @@ mod tests {
         assert_eq!(queue_size(), 1.0);
 
         record_batch_dispatched(metadata.len());
+        assert_eq!(queue_size(), 0.0);
+    }
+
+    fn entry(n_tokens: usize) -> (Entry, Receiver<Result<InferResult, BackendError>>) {
+        let (response_tx, response_rx) = oneshot::channel();
+        (
+            Entry {
+                encoding: ValidEncoding {
+                    input_ids: vec![1; n_tokens],
+                    token_type_ids: vec![0; n_tokens],
+                    position_ids: (0..n_tokens as u32).collect(),
+                },
+                metadata: Metadata {
+                    response_tx,
+                    tokenization: Duration::ZERO,
+                    queue_time: Instant::now(),
+                    prompt_tokens: n_tokens,
+                    pooling: true,
+                },
+            },
+            response_rx,
+        )
+    }
+
+    #[test]
+    fn test_append_many_keeps_order_and_counts_every_entry() {
+        let _lock = queue_size_lock();
+        let runtime = Runtime::new().unwrap();
+        // A padded model: a batch costs its longest entry times its size
+        let queue = Queue::new(true, 64, None, 16);
+
+        let (entries, _receivers): (Vec<_>, Vec<_>) =
+            [32, 30, 8, 8, 8, 4].into_iter().map(entry).unzip();
+        queue.append_many(entries);
+        queue.append_many(Vec::new());
+        wait_for_queue_size(6);
+
+        // Sorted by length, the two long entries fill one batch and the four short ones the next
+        let (metadata, batch) = runtime.block_on(queue.next_batch()).unwrap();
+        assert_eq!(batch.cumulative_seq_lengths, vec![0, 32, 62]);
+        record_batch_dispatched(metadata.len());
+        let (metadata, batch) = runtime.block_on(queue.next_batch()).unwrap();
+        assert_eq!(batch.cumulative_seq_lengths, vec![0, 8, 16, 24, 28]);
+        record_batch_dispatched(metadata.len());
+        assert!(runtime.block_on(queue.next_batch()).is_none());
         assert_eq!(queue_size(), 0.0);
     }
 }
