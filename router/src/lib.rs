@@ -215,13 +215,16 @@ pub async fn run(
         },
     };
 
-    let base_input_length = match st_config.and_then(|config| config.max_seq_length) {
-        Some(max_seq_length) => max_seq_length,
-        None => {
-            tracing::warn!("Could not find `max_seq_length` in a Sentence Transformers config");
-            max_position_embeddings - position_offset
-        }
-    };
+    let tokenizer_config: Option<TokenizerConfig> =
+        fs::read_to_string(model_root.join("tokenizer_config.json"))
+            .ok()
+            .and_then(|config| serde_json::from_str(&config).ok());
+
+    let base_input_length = get_base_input_length(
+        st_config.as_ref(),
+        tokenizer_config.as_ref(),
+        max_position_embeddings - position_offset,
+    );
 
     let max_input_length = if base_input_length > max_batch_tokens {
         if !auto_truncate {
@@ -422,6 +425,30 @@ pub async fn run(
     }
 }
 
+fn get_base_input_length(
+    st_config: Option<&STConfig>,
+    tokenizer_config: Option<&TokenizerConfig>,
+    max_model_length: usize,
+) -> usize {
+    if let Some(max_seq_length) = st_config.and_then(|config| config.max_seq_length) {
+        return max_seq_length;
+    }
+
+    // Sentence Transformers v5.4.0+ does not save `max_seq_length`, it uses the tokenizer
+    // `model_max_length` capped at the model limit
+    let model_max_length = st_config
+        .and(tokenizer_config)
+        .and_then(|config| config.model_max_length)
+        .filter(|&length| length >= 1.0);
+    match model_max_length {
+        Some(model_max_length) => (model_max_length as usize).min(max_model_length),
+        None => {
+            tracing::warn!("Could not find `max_seq_length` in a Sentence Transformers config");
+            max_model_length
+        }
+    }
+}
+
 fn get_backend_model_type(
     config: &ModelConfig,
     model_root: &Path,
@@ -540,6 +567,12 @@ impl TryFrom<PoolConfig> for Pool {
 #[derive(Debug, Deserialize)]
 pub struct STConfig {
     pub max_seq_length: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TokenizerConfig {
+    // NOTE: `f64` because Transformers saves `int(1e30)` for tokenizers without a limit
+    pub model_max_length: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -818,5 +851,25 @@ mod metadata_tests {
             let config: STConfig = serde_json::from_value(value).unwrap();
             assert_eq!(config.max_seq_length, None);
         }
+    }
+
+    #[test]
+    fn tokenizer_length_is_used_when_sentence_transformers_length_is_omitted() {
+        let base_input_length = |st_config: Option<serde_json::Value>, tokenizer_config| {
+            let st_config: Option<STConfig> =
+                st_config.map(|config| serde_json::from_value(config).unwrap());
+            let tokenizer_config: TokenizerConfig = serde_json::from_str(tokenizer_config).unwrap();
+            get_base_input_length(st_config.as_ref(), Some(&tokenizer_config), 512)
+        };
+        let limit = r#"{"model_max_length": 128}"#;
+        let no_limit = r#"{"model_max_length": 1000000000000000019884624838656}"#;
+
+        assert_eq!(base_input_length(Some(json!({})), limit), 128);
+        assert_eq!(base_input_length(Some(json!({})), no_limit), 512);
+        assert_eq!(base_input_length(Some(json!({})), "{}"), 512);
+        // An explicit `max_seq_length` wins, and models without the file keep the model limit
+        let explicit = Some(json!({"max_seq_length": 256}));
+        assert_eq!(base_input_length(explicit, limit), 256);
+        assert_eq!(base_input_length(None, limit), 512);
     }
 }

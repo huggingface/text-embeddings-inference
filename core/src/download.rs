@@ -56,7 +56,11 @@ pub async fn download_artifacts(api: &ApiRepo, pool_config: bool) -> Result<Path
     // `ST_CONFIG_NAMES` (no warn on failure as it's a legacy file)
     // NOTE: used to define the `max_seq_length`, otherwise it will be defined as
     // `max_position_embeddings - position_offset` from the `config.json` file
-    let _ = download_st_config_legacy(api).await;
+    if download_st_config_legacy(api).await.is_ok() {
+        // NOTE: since Sentence Transformers v5.4.0 the file above has no `max_seq_length`, and the
+        // limit is the tokenizer `model_max_length` instead
+        let _ = download_file(api, "tokenizer_config.json").await;
+    }
 
     // Download the actual Sentence Transformers configuration file
     let _ = download_file(api, "config_sentence_transformers.json")
