@@ -258,7 +258,7 @@ enum QueueCommand {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
     use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -280,7 +280,7 @@ mod tests {
     }
 
     /// `te_queue_size` is global to the test binary: tests reading it must not run concurrently
-    fn queue_size_lock() -> MutexGuard<'static, ()> {
+    pub(crate) fn queue_size_lock() -> MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
         let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         snapshotter();
