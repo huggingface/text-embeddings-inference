@@ -31,9 +31,7 @@ use simsimd::SpatialSimilarity;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use text_embeddings_backend::BackendError;
-use text_embeddings_core::infer::{
-    AllEmbeddingsInferResponse, Infer, InferMetadata, PooledEmbeddingsInferResponse,
-};
+use text_embeddings_core::infer::{AllEmbeddingsInferResponse, Infer, InferMetadata};
 use text_embeddings_core::tokenization::{into_tokens, SimpleToken as CoreSimpleToken};
 use text_embeddings_core::TextEmbeddingsError;
 use tokio::sync::OwnedSemaphorePermit;
@@ -343,32 +341,6 @@ async fn rerank(
         ErrorResponse::from(err)
     })?;
 
-    // Closure for rerank
-    let rerank_inner = move |query: String, text: String, truncate: bool, infer: Infer| async move {
-        let permit = infer.try_acquire_permit().map_err(ErrorResponse::from)?;
-
-        let response = infer
-            .predict(
-                (query, text),
-                truncate,
-                req.truncation_direction.into(),
-                req.raw_scores,
-                permit,
-            )
-            .await
-            .map_err(ErrorResponse::from)?;
-
-        let score = response.results[0];
-
-        Ok::<(usize, Duration, Duration, Duration, f32), ErrorResponse>((
-            response.metadata.prompt_tokens,
-            response.metadata.tokenization,
-            response.metadata.queue,
-            response.metadata.inference,
-            score,
-        ))
-    };
-
     let truncate = req.truncate.unwrap_or(info.auto_truncate);
 
     let (response, metadata) = {
@@ -391,24 +363,42 @@ async fn rerank(
             Err(err)?;
         }
 
-        let mut futures = Vec::with_capacity(batch_size);
         let query_chars = req.query.chars().count();
         let mut compute_chars = query_chars * batch_size;
 
+        // Every query and text pair counts against the concurrency limit; take the permits of
+        // the whole request before any work is done for it
+        let mut permits = Vec::with_capacity(batch_size);
+        let mut inputs = Vec::with_capacity(batch_size);
         for text in &req.texts {
             compute_chars += text.chars().count();
-            let local_infer = infer.clone();
-            futures.push(rerank_inner(
-                req.query.clone(),
-                text.clone(),
-                truncate,
-                local_infer.0,
-            ))
+            permits.push(infer.try_acquire_permit().map_err(ErrorResponse::from)?);
+            inputs.push((req.query.clone(), text.clone()).into());
         }
-        let results = join_all(futures)
+
+        // The pairs are tokenized, then queued together, so that the backend scores them in as
+        // few batches as possible
+        let results = infer
+            .predict_group(
+                inputs,
+                truncate,
+                req.truncation_direction.into(),
+                req.raw_scores,
+                permits,
+            )
             .await
+            .map_err(ErrorResponse::from)?
             .into_iter()
-            .collect::<Result<Vec<(usize, Duration, Duration, Duration, f32)>, ErrorResponse>>()?;
+            .map(|response| {
+                (
+                    response.metadata.prompt_tokens,
+                    response.metadata.tokenization,
+                    response.metadata.queue,
+                    response.metadata.inference,
+                    response.results[0],
+                )
+            })
+            .collect::<Vec<(usize, Duration, Duration, Duration, f32)>>();
 
         let mut ranks = Vec::with_capacity(batch_size);
         let mut total_tokenization_time = 0;
@@ -662,37 +652,29 @@ async fn embed(
                 Err(err)?;
             }
 
-            let mut futures = Vec::with_capacity(batch_size);
+            // Every input counts against the concurrency limit; take the permits of the whole
+            // request before any work is done for it
+            let mut permits = Vec::with_capacity(batch_size);
             let mut compute_chars = 0;
 
-            for input in inputs {
+            for input in &inputs {
                 compute_chars += input.count_chars();
-
-                let local_infer = infer.clone();
-                let prompt_name = req.prompt_name.clone();
-
-                let permit = local_infer
-                    .try_acquire_permit()
-                    .map_err(ErrorResponse::from)?;
-
-                futures.push(async move {
-                    local_infer
-                        .embed_pooled(
-                            input,
-                            truncate,
-                            req.truncation_direction.into(),
-                            prompt_name,
-                            req.normalize,
-                            req.dimensions,
-                            permit,
-                        )
-                        .await
-                })
+                permits.push(infer.try_acquire_permit().map_err(ErrorResponse::from)?);
             }
-            let results = join_all(futures)
+
+            // The inputs are tokenized, then queued together, so that the backend embeds them
+            // in as few batches as possible
+            let results = infer
+                .embed_pooled_group(
+                    inputs,
+                    truncate,
+                    req.truncation_direction.into(),
+                    req.prompt_name,
+                    req.normalize,
+                    req.dimensions,
+                    permits,
+                )
                 .await
-                .into_iter()
-                .collect::<Result<Vec<PooledEmbeddingsInferResponse>, TextEmbeddingsError>>()
                 .map_err(ErrorResponse::from)?;
 
             let mut embeddings = Vec::with_capacity(batch_size);
@@ -1238,36 +1220,29 @@ async fn openai_embed(
                 Err(err)?;
             }
 
-            let mut futures = Vec::with_capacity(batch_size);
+            // Every input counts against the concurrency limit; take the permits of the whole
+            // request before any work is done for it
+            let mut permits = Vec::with_capacity(batch_size);
             let mut compute_chars = 0;
 
-            for input in inputs {
+            for input in &inputs {
                 compute_chars += input.count_chars();
-
-                let local_infer = infer.clone();
-
-                let permit = local_infer
-                    .try_acquire_permit()
-                    .map_err(ErrorResponse::from)?;
-
-                futures.push(async move {
-                    local_infer
-                        .embed_pooled(
-                            input,
-                            truncate,
-                            tokenizers::TruncationDirection::Right,
-                            None,
-                            true,
-                            req.dimensions,
-                            permit,
-                        )
-                        .await
-                })
+                permits.push(infer.try_acquire_permit().map_err(ErrorResponse::from)?);
             }
-            let results = join_all(futures)
+
+            // The inputs are tokenized, then queued together, so that the backend embeds them
+            // in as few batches as possible
+            let results = infer
+                .embed_pooled_group(
+                    inputs,
+                    truncate,
+                    tokenizers::TruncationDirection::Right,
+                    None,
+                    true,
+                    req.dimensions,
+                    permits,
+                )
                 .await
-                .into_iter()
-                .collect::<Result<Vec<PooledEmbeddingsInferResponse>, TextEmbeddingsError>>()
                 .map_err(ErrorResponse::from)?;
 
             let mut embeddings = Vec::with_capacity(batch_size);

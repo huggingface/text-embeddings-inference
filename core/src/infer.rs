@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use text_embeddings_backend::{Backend, BackendError, Embedding, ModelType};
 use tokenizers::TruncationDirection;
 use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 use tracing::instrument;
 
 /// Inference struct
@@ -274,7 +275,118 @@ impl Infer {
             )
             .await?;
 
-        let InferResult::PooledEmbedding(mut response) = results else {
+        self.finish_embed_pooled(results, normalize, dimensions, start_time)
+    }
+
+    /// Embed the inputs of one request as a group.
+    ///
+    /// `embed_pooled` on each input alone queues the inputs one by one as their tokenization
+    /// ends, so the backend takes the first of them as a batch of one and the others in arrival
+    /// order. Here every input is tokenized first, then all of them enter the queue in one step:
+    /// they leave in as few batches as the limits allow. They are queued in the order of the
+    /// request, or longest first for a padded model, so that each of its batches is padded to a
+    /// length close to that of all its members. Nothing is queued if one input fails
+    /// tokenization. Responses come back in the order of `inputs`.
+    ///
+    /// `permits` holds the permit of each input, in the order of `inputs`: each one is released
+    /// when the result of its input arrives. Dropping the returned future stops the tokenization
+    /// of the inputs, releases every permit and lets the queue skip the inputs still waiting.
+    #[allow(clippy::too_many_arguments)]
+    #[instrument(skip(self, inputs, permits))]
+    pub async fn embed_pooled_group<I: Into<EncodingInput> + std::fmt::Debug>(
+        &self,
+        inputs: Vec<I>,
+        truncate: bool,
+        truncation_direction: TruncationDirection,
+        prompt_name: Option<String>,
+        normalize: bool,
+        dimensions: Option<usize>,
+        permits: Vec<OwnedSemaphorePermit>,
+    ) -> Result<Vec<PooledEmbeddingsInferResponse>, TextEmbeddingsError> {
+        let start_time = Instant::now();
+
+        if self.is_splade() && normalize {
+            let counter = metrics::counter!("te_request_failure", "err" => "model_type");
+            counter.increment(1);
+
+            let message = "`normalize` is not available for SPLADE models".to_string();
+            tracing::error!("{message}");
+            return Err(TextEmbeddingsError::Backend(BackendError::Inference(
+                message,
+            )));
+        }
+
+        if dimensions == Some(0) {
+            metrics::counter!("te_request_failure", "err" => "validation").increment(1);
+            let message = "`dimensions` should be positive".to_string();
+            tracing::error!("{message}");
+            return Err(TextEmbeddingsError::Validation(message));
+        }
+
+        if self.is_classifier() {
+            let counter = metrics::counter!("te_request_failure", "err" => "model_type");
+            counter.increment(1);
+            let message = "Model is not an embedding model".to_string();
+            tracing::error!("{message}");
+            return Err(TextEmbeddingsError::Backend(BackendError::Inference(
+                message,
+            )));
+        }
+
+        let counter = metrics::counter!("te_embed_count");
+        counter.increment(inputs.len() as u64);
+
+        let receivers = queue_group(
+            &self.tokenization,
+            &self.queue,
+            &self.notify_batching_task,
+            inputs.into_iter().map(Into::into).collect(),
+            truncate,
+            truncation_direction,
+            prompt_name,
+            true,
+            self.backend.padded_model,
+            start_time,
+        )
+        .await?;
+
+        let mut responses = Vec::with_capacity(receivers.len());
+        let mut error = None;
+        for response in await_group(receivers, permits).await {
+            match response {
+                Ok(response) => {
+                    if error.is_none() {
+                        match self.finish_embed_pooled(response, normalize, dimensions, start_time)
+                        {
+                            Ok(response) => responses.push(response),
+                            Err(err) => error = Some(err),
+                        }
+                    }
+                }
+                Err(err) => {
+                    let counter = metrics::counter!("te_request_failure", "err" => "inference");
+                    counter.increment(1);
+                    tracing::error!("{err}");
+                    error.get_or_insert(TextEmbeddingsError::Backend(err));
+                }
+            }
+        }
+
+        match error {
+            Some(err) => Err(err),
+            None => Ok(responses),
+        }
+    }
+
+    /// Dimensions, normalization, timings and metrics of one pooled embedding
+    fn finish_embed_pooled(
+        &self,
+        response: InferResult,
+        normalize: bool,
+        dimensions: Option<usize>,
+        start_time: Instant,
+    ) -> Result<PooledEmbeddingsInferResponse, TextEmbeddingsError> {
+        let InferResult::PooledEmbedding(mut response) = response else {
             panic!("unexpected enum variant")
         };
 
@@ -452,6 +564,92 @@ impl Infer {
                 err
             })?;
 
+        self.finish_predict(response, raw_scores, start_time)
+    }
+
+    /// Score the inputs of one request (a re-rank: one query against many texts) as a group.
+    ///
+    /// `predict` on each input alone queues the inputs one by one as their tokenization ends, so
+    /// the backend takes the first of them as a batch of one and the others in arrival order.
+    /// Here every input is tokenized first, then all of them enter the queue in one step, longest
+    /// first: they leave in as few batches as the limits allow, and a padded model pads each
+    /// batch to a length close to that of all its members. Nothing is queued if one input fails
+    /// tokenization. Responses come back in the order of `inputs`.
+    ///
+    /// `permits` holds the permit of each input, in the order of `inputs`: each one is released
+    /// when the result of its input arrives. Dropping the returned future stops the tokenization
+    /// of the inputs, releases every permit and lets the queue skip the inputs still waiting.
+    #[instrument(skip(self, inputs, permits))]
+    pub async fn predict_group(
+        &self,
+        inputs: Vec<EncodingInput>,
+        truncate: bool,
+        truncation_direction: TruncationDirection,
+        raw_scores: bool,
+        permits: Vec<OwnedSemaphorePermit>,
+    ) -> Result<Vec<ClassificationInferResponse>, TextEmbeddingsError> {
+        if !self.is_classifier() {
+            let counter = metrics::counter!("te_request_failure", "err" => "model_type");
+            counter.increment(1);
+            let message = "Model is not a classifier model".to_string();
+            return Err(TextEmbeddingsError::Backend(BackendError::Inference(
+                message,
+            )));
+        }
+
+        let start_time = Instant::now();
+        let counter = metrics::counter!("te_predict_count");
+        counter.increment(inputs.len() as u64);
+
+        // Longest first: a padded model pads each batch to a length close to that of its members
+        let receivers = queue_group(
+            &self.tokenization,
+            &self.queue,
+            &self.notify_batching_task,
+            inputs,
+            truncate,
+            truncation_direction,
+            None,
+            true,
+            true,
+            start_time,
+        )
+        .await?;
+
+        let mut responses = Vec::with_capacity(receivers.len());
+        let mut error = None;
+        for response in await_group(receivers, permits).await {
+            match response {
+                Ok(response) => {
+                    if error.is_none() {
+                        match self.finish_predict(response, raw_scores, start_time) {
+                            Ok(response) => responses.push(response),
+                            Err(err) => error = Some(err),
+                        }
+                    }
+                }
+                Err(err) => {
+                    let counter = metrics::counter!("te_request_failure", "err" => "inference");
+                    counter.increment(1);
+                    tracing::error!("{err}");
+                    error.get_or_insert(TextEmbeddingsError::Backend(err));
+                }
+            }
+        }
+
+        match error {
+            Some(err) => Err(err),
+            None => Ok(responses),
+        }
+    }
+
+    /// Activation, timings and metrics of one classification result
+    fn finish_predict(
+        &self,
+        response: InferResult,
+        raw_scores: bool,
+        start_time: Instant,
+    ) -> Result<ClassificationInferResponse, TextEmbeddingsError> {
         let InferResult::Classification(mut response) = response else {
             panic!("unexpected enum variant")
         };
@@ -505,6 +703,131 @@ impl Infer {
     pub fn health_watcher(&self) -> watch::Receiver<bool> {
         self.backend.health_watcher()
     }
+}
+
+/// Tokenize the inputs of one request, then append them to the queue in one step and wake the
+/// batching task once.
+///
+/// The entries are queued in the order of `inputs`, or by decreasing number of tokens with
+/// `longest_first` (the order of the request is kept among equal lengths). Nothing is queued if
+/// one input fails tokenization. The returned receivers are in the order of `inputs`.
+///
+/// The tokenization tasks belong to the returned future: dropping it aborts them.
+#[allow(clippy::too_many_arguments)]
+async fn queue_group(
+    tokenization: &Tokenization,
+    queue: &Queue,
+    notify: &Notify,
+    inputs: Vec<EncodingInput>,
+    truncate: bool,
+    truncation_direction: TruncationDirection,
+    prompt_name: Option<String>,
+    pooling: bool,
+    longest_first: bool,
+    start_time: Instant,
+) -> Result<Vec<oneshot::Receiver<Result<InferResult, BackendError>>>, TextEmbeddingsError> {
+    // Tokenization, on every tokenization worker at once
+    let mut tasks = JoinSet::new();
+    for (index, input) in inputs.into_iter().enumerate() {
+        let tokenization = tokenization.clone();
+        let prompt_name = prompt_name.clone();
+        tasks.spawn(async move {
+            let encoding = tokenization
+                .encode(input, truncate, truncation_direction, prompt_name)
+                .await;
+            (index, encoding, start_time.elapsed())
+        });
+    }
+
+    let mut encodings: Vec<_> = (0..tasks.len()).map(|_| None).collect();
+    let mut error = None;
+    while let Some(task) = tasks.join_next().await {
+        let (index, encoding, tokenization) =
+            task.expect("Tokenization task panicked. This is a bug.");
+        match encoding {
+            Ok(encoding) => encodings[index] = Some((encoding, tokenization)),
+            Err(err) => {
+                let counter = metrics::counter!("te_request_failure", "err" => "tokenization");
+                counter.increment(1);
+                tracing::error!("{err}");
+                error.get_or_insert(err);
+            }
+        }
+    }
+    if let Some(err) = error {
+        return Err(err);
+    }
+    let encodings: Vec<_> = encodings
+        .into_iter()
+        .map(|encoding| encoding.expect("each input was tokenized"))
+        .collect();
+
+    let mut order: Vec<usize> = (0..encodings.len()).collect();
+    if longest_first {
+        // A stable sort keeps the order of the request among equal lengths
+        order.sort_by_key(|&i| std::cmp::Reverse(encodings[i].0.input_ids.len()));
+    }
+
+    let mut encodings: Vec<_> = encodings.into_iter().map(Some).collect();
+    let mut receivers: Vec<_> = (0..encodings.len()).map(|_| None).collect();
+    let mut entries = Vec::with_capacity(encodings.len());
+    let queue_time = Instant::now();
+    for i in order {
+        let (encoding, tokenization) = encodings[i].take().expect("each index is taken once");
+        let (response_tx, response_rx) = oneshot::channel();
+        receivers[i] = Some(response_rx);
+        entries.push(Entry {
+            metadata: Metadata {
+                response_tx,
+                tokenization,
+                queue_time,
+                prompt_tokens: encoding.input_ids.len(),
+                pooling,
+            },
+            encoding,
+        });
+    }
+
+    queue.append_many(entries);
+    notify.notify_one();
+
+    Ok(receivers
+        .into_iter()
+        .map(|response_rx| response_rx.expect("each index has a receiver"))
+        .collect())
+}
+
+/// Wait for the results of the entries of one group, returned in the order of `receivers`.
+///
+/// Each entry holds its permit (the one at the same index) until its own result arrives.
+/// Dropping the returned future aborts the waits: the permits left are released and the response
+/// channels close, so that the queue skips the entries that were not batched yet.
+async fn await_group(
+    receivers: Vec<oneshot::Receiver<Result<InferResult, BackendError>>>,
+    permits: Vec<OwnedSemaphorePermit>,
+) -> Vec<Result<InferResult, BackendError>> {
+    let mut permits = permits.into_iter();
+    let mut tasks = JoinSet::new();
+    for (index, response_rx) in receivers.into_iter().enumerate() {
+        let permit = permits.next();
+        tasks.spawn(async move {
+            let response = response_rx.await.expect(
+                "Infer batching task dropped the sender without sending a response. This is a bug.",
+            );
+            drop(permit);
+            (index, response)
+        });
+    }
+
+    let mut responses: Vec<_> = (0..tasks.len()).map(|_| None).collect();
+    while let Some(task) = tasks.join_next().await {
+        let (index, response) = task.expect("Response task panicked. This is a bug.");
+        responses[index] = Some(response);
+    }
+    responses
+        .into_iter()
+        .map(|response| response.expect("each entry has a response"))
+        .collect()
 }
 
 #[instrument(skip_all)]
@@ -703,6 +1026,8 @@ pub struct AllEmbeddingsInferResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::tests::queue_size_lock;
+    use tokio::runtime::Runtime;
 
     #[test]
     fn normalize_zero_embedding() {
@@ -800,5 +1125,263 @@ mod tests {
             let err = softmax(&mut scores).unwrap_err();
             assert!(matches!(&err, BackendError::Inference(m) if m == "score is not finite"));
         }
+    }
+
+    fn classification(score: f32) -> Result<InferResult, BackendError> {
+        Ok(InferResult::Classification(ClassificationInferResponse {
+            results: vec![score],
+            metadata: InferMetadata {
+                prompt_tokens: 1,
+                tokenization: Duration::ZERO,
+                queue: Duration::ZERO,
+                inference: Duration::ZERO,
+            },
+        }))
+    }
+
+    /// Yield until `condition` holds: the tasks of the group run on the same thread
+    async fn settle(condition: impl Fn() -> bool) {
+        for _ in 0..1000 {
+            if condition() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("condition not reached");
+    }
+
+    #[tokio::test]
+    async fn group_releases_each_permit_with_its_result_and_keeps_the_order() {
+        let semaphore = Arc::new(Semaphore::new(3));
+        let mut senders = Vec::new();
+        let mut receivers = Vec::new();
+        let mut permits = Vec::new();
+        for _ in 0..3 {
+            let (response_tx, response_rx) = oneshot::channel();
+            senders.push(response_tx);
+            receivers.push(response_rx);
+            permits.push(semaphore.clone().try_acquire_owned().unwrap());
+        }
+        assert_eq!(semaphore.available_permits(), 0);
+
+        let group = tokio::spawn(await_group(receivers, permits));
+
+        // The last entry is answered first: its permit is free before the others answer
+        let _ = senders.pop().unwrap().send(classification(2.0));
+        settle(|| semaphore.available_permits() == 1).await;
+        let _ = senders.pop().unwrap().send(classification(1.0));
+        let _ = senders.pop().unwrap().send(classification(0.0));
+
+        let scores: Vec<f32> = group
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|response| match response {
+                Ok(InferResult::Classification(response)) => response.results[0],
+                _ => panic!("unexpected response"),
+            })
+            .collect();
+        assert_eq!(scores, vec![0.0, 1.0, 2.0]);
+        assert_eq!(semaphore.available_permits(), 3);
+    }
+
+    #[tokio::test]
+    async fn dropped_group_releases_its_permits_and_closes_its_channels() {
+        let semaphore = Arc::new(Semaphore::new(2));
+        let mut senders = Vec::new();
+        let mut receivers = Vec::new();
+        let mut permits = Vec::new();
+        for _ in 0..2 {
+            let (response_tx, response_rx) =
+                oneshot::channel::<Result<InferResult, BackendError>>();
+            senders.push(response_tx);
+            receivers.push(response_rx);
+            permits.push(semaphore.clone().try_acquire_owned().unwrap());
+        }
+
+        // The request is cancelled while its entries wait in the queue
+        let group = tokio::spawn(await_group(receivers, permits));
+        tokio::task::yield_now().await;
+        group.abort();
+
+        settle(|| semaphore.available_permits() == 2).await;
+        // The queue drops the entries whose response channel is closed
+        assert!(senders.iter().all(|response_tx| response_tx.is_closed()));
+    }
+
+    /// A tokenizer of words: one token for each `a` or `b`
+    fn tokenization() -> Tokenization {
+        use tokenizers::models::wordlevel::WordLevel;
+        use tokenizers::pre_tokenizers::whitespace::Whitespace;
+
+        let vocab = [("a", 0), ("b", 1), ("[UNK]", 2)];
+        let model = WordLevel::builder()
+            .vocab(vocab.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+            .unk_token("[UNK]".to_string())
+            .build()
+            .unwrap();
+        let mut tokenizer = tokenizers::Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(Whitespace {}));
+        Tokenization::new(2, tokenizer, 16, 0, None, None)
+    }
+
+    /// Tokenize and queue `inputs` as one group, as `embed_pooled_group` does
+    async fn queue_inputs(
+        tokenization: &Tokenization,
+        queue: &Queue,
+        notify: &Notify,
+        inputs: &[&str],
+        longest_first: bool,
+    ) -> Result<Vec<oneshot::Receiver<Result<InferResult, BackendError>>>, TextEmbeddingsError>
+    {
+        queue_group(
+            tokenization,
+            queue,
+            notify,
+            inputs
+                .iter()
+                .map(|input| input.to_string().into())
+                .collect(),
+            false,
+            TruncationDirection::Right,
+            None,
+            true,
+            longest_first,
+            Instant::now(),
+        )
+        .await
+    }
+
+    #[test]
+    fn group_reaches_the_backend_as_one_batch_and_answers_in_the_order_of_the_request() {
+        let _lock = queue_size_lock();
+        let runtime = Runtime::new().unwrap();
+        let tokenization = tokenization();
+        let queue = Queue::new(false, 64, None, 16);
+        let notify = Arc::new(Notify::new());
+
+        // Fake backend: reports the batches it receives, the embedding of an input is its length
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel::<Vec<usize>>();
+        let (embed_tx, mut embed_rx) = mpsc::channel::<NextBatch>(1);
+        runtime.spawn(batching_task(queue.clone(), notify.clone(), embed_tx));
+        runtime.spawn(async move {
+            while let Some((metadata, _)) = embed_rx.recv().await {
+                record_batch_dispatched(metadata.len());
+                let _ = started_tx.send(metadata.iter().map(|m| m.prompt_tokens).collect());
+                for m in metadata {
+                    let _ = m.response_tx.send(Ok(InferResult::PooledEmbedding(
+                        PooledEmbeddingsInferResponse {
+                            results: vec![m.prompt_tokens as f32],
+                            metadata: InferMetadata {
+                                prompt_tokens: m.prompt_tokens,
+                                tokenization: m.tokenization,
+                                queue: m.queue_time.elapsed(),
+                                inference: Duration::ZERO,
+                            },
+                        },
+                    )));
+                }
+            }
+        });
+
+        let inputs = [
+            "a b",
+            "a b a b a",
+            "a",
+            "b a b",
+            "b",
+            "a a",
+            "b b b b",
+            "a b",
+        ];
+        for (longest_first, batch) in [
+            (false, vec![2, 5, 1, 3, 1, 2, 4, 2]),
+            (true, vec![5, 4, 3, 2, 2, 2, 1, 1]),
+        ] {
+            let semaphore = Arc::new(Semaphore::new(inputs.len()));
+            let permits: Vec<_> = (0..inputs.len())
+                .map(|_| semaphore.clone().try_acquire_owned().unwrap())
+                .collect();
+
+            let lengths: Vec<f32> = runtime.block_on(async {
+                let receivers =
+                    queue_inputs(&tokenization, &queue, &notify, &inputs, longest_first)
+                        .await
+                        .unwrap();
+                await_group(receivers, permits)
+                    .await
+                    .into_iter()
+                    .map(|response| match response {
+                        Ok(InferResult::PooledEmbedding(response)) => response.results[0],
+                        _ => panic!("unexpected response"),
+                    })
+                    .collect()
+            });
+
+            // One batch for the whole request, whatever the time each tokenization took
+            assert_eq!(started_rx.blocking_recv().unwrap(), batch);
+            assert!(started_rx.try_recv().is_err());
+            // Each input gets its own result
+            assert_eq!(lengths, [2.0, 5.0, 1.0, 3.0, 1.0, 2.0, 4.0, 2.0]);
+            assert_eq!(semaphore.available_permits(), inputs.len());
+        }
+    }
+
+    #[test]
+    fn group_with_an_input_that_fails_tokenization_queues_nothing() {
+        let _lock = queue_size_lock();
+        let runtime = Runtime::new().unwrap();
+        let tokenization = tokenization();
+        let queue = Queue::new(false, 64, None, 16);
+        let notify = Notify::new();
+
+        runtime.block_on(async {
+            // An empty input is refused
+            let result = queue_inputs(&tokenization, &queue, &notify, &["a b", "", "a"], false);
+            assert!(matches!(result.await, Err(TextEmbeddingsError::Empty(_))));
+            assert!(queue.next_batch().await.is_none());
+
+            // Too long without `truncate`
+            let inputs = ["a", &"a ".repeat(17)];
+            let result = queue_inputs(&tokenization, &queue, &notify, &inputs, true);
+            assert!(matches!(
+                result.await,
+                Err(TextEmbeddingsError::Validation(_))
+            ));
+            assert!(queue.next_batch().await.is_none());
+        });
+    }
+
+    #[test]
+    fn dropped_group_is_skipped_by_the_queue() {
+        let _lock = queue_size_lock();
+        let runtime = Runtime::new().unwrap();
+        let tokenization = tokenization();
+        let queue = Queue::new(false, 64, None, 16);
+        let notify = Notify::new();
+
+        runtime.block_on(async {
+            let semaphore = Arc::new(Semaphore::new(3));
+            let permits: Vec<_> = (0..3)
+                .map(|_| semaphore.clone().try_acquire_owned().unwrap())
+                .collect();
+            let receivers = queue_inputs(&tokenization, &queue, &notify, &["a", "a b", "b"], false)
+                .await
+                .unwrap();
+
+            // The client goes away while the backend is busy with another batch
+            let group = tokio::spawn(await_group(receivers, permits));
+            tokio::task::yield_now().await;
+            group.abort();
+            // The waits end on the other threads of the runtime
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while semaphore.available_permits() != 3 {
+                assert!(Instant::now() < deadline, "permits not released");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            // Nothing of the request is left for the backend
+            assert!(queue.next_batch().await.is_none());
+        });
     }
 }
