@@ -289,3 +289,43 @@ jobs:
           labels: ${{ steps.meta-grpc.outputs.labels }}
           cache-from: ${{ steps.cache-backend.outputs.s3 == 'true' && format('type=s3,region=us-east-1,bucket={0},name=text-embeddings-inference-cache-{1}-grpc,access_key_id={2},secret_access_key={3},session_token={4},mode=max', vars.AWS_S3BUCKET_GITHUB_BUILDX_CACHE, matrix.name, steps.aws-creds.outputs.aws-access-key-id, steps.aws-creds.outputs.aws-secret-access-key, steps.aws-creds.outputs.aws-session-token) || format('type=gha,version=2,scope=tei-{0}-grpc', matrix.name) }}
           cache-to: ${{ needs.matrix.outputs.is_pr != 'true' && (steps.cache-backend.outputs.s3 == 'true' && format('type=s3,region=us-east-1,bucket={0},name=text-embeddings-inference-cache-{1}-grpc,access_key_id={2},secret_access_key={3},session_token={4},mode=max', vars.AWS_S3BUCKET_GITHUB_BUILDX_CACHE, matrix.name, steps.aws-creds.outputs.aws-access-key-id, steps.aws-creds.outputs.aws-secret-access-key, steps.aws-creds.outputs.aws-session-token) || format('type=gha,version=2,scope=tei-{0}-grpc', matrix.name)) || '' }}
+
+  sign-published-images:
+    needs: [matrix, build-and-push-image]
+    if: ${{ !cancelled() && needs.matrix.outputs.run == 'true' && needs.matrix.outputs.publish == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      id-token: write
+    steps:
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign published Docker image
+        env:
+          SOURCE_SHA: ${{ needs.matrix.outputs.sha }}
+          IMAGE: ghcr.io/huggingface/text-embeddings-inference:${{ matrix.imageNamePrefix }}sha-
+        run: |
+          ref="${IMAGE}${SOURCE_SHA:0:7}"
+          digest="$(docker buildx imagetools inspect "$ref" --format '{{ .Manifest.Digest }}')"
+          cosign sign --yes "ghcr.io/huggingface/text-embeddings-inference@$digest"
+
+      - name: Sign published gRPC Docker image
+        if: ${{ matrix.grpc }}
+        env:
+          SOURCE_SHA: ${{ needs.matrix.outputs.sha }}
+          IMAGE: ghcr.io/huggingface/text-embeddings-inference:${{ matrix.imageNamePrefix }}sha-
+        run: |
+          ref="${IMAGE}${SOURCE_SHA:0:7}-grpc"
+          digest="$(docker buildx imagetools inspect "$ref" --format '{{ .Manifest.Digest }}')"
+          cosign sign --yes "ghcr.io/huggingface/text-embeddings-inference@$digest"
