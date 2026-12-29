@@ -470,7 +470,7 @@ curl 127.0.0.1:8080/predict \
 
 ### Using SPLADE pooling
 
-You can choose to activate SPLADE pooling for Bert and Distilbert MaskedLM architectures:
+You can choose to activate SPLADE pooling for Bert, Distilbert, RoBERTa, XLM-RoBERTa and CamemBERT MaskedLM architectures:
 
 ```shell
 model=naver/efficient-splade-VI-BT-large-query
