@@ -517,6 +517,7 @@ impl BertSpladeHead {
     }
 
     pub(crate) fn load_roberta(vb: VarBuilder, config: &BertConfig) -> Result<Self> {
+        let word_embeddings = vb.pp("roberta.embeddings.word_embeddings");
         let vb = vb.pp("lm_head");
         let transform_weight = vb
             .pp("dense")
@@ -534,9 +535,14 @@ impl BertSpladeHead {
             config.layer_norm_eps as f32,
         )?;
 
-        let decoder_weight = vb
-            .pp("decoder")
-            .get((config.vocab_size, config.hidden_size), "weight")?;
+        // As in `load`, the decoder weight is left out of the Safetensors file when it is tied to the
+        // word embeddings. RoBERTa, XLM-RoBERTa and CamemBERT all save those as `roberta.embeddings`
+        let decoder_weight = if vb.contains_tensor("decoder.weight") {
+            vb.pp("decoder")
+        } else {
+            word_embeddings
+        }
+        .get((config.vocab_size, config.hidden_size), "weight")?;
         let decoder_bias = vb.get(config.vocab_size, "bias")?;
         let decoder = Linear::new(decoder_weight, Some(decoder_bias), Some(HiddenAct::Relu));
 
@@ -951,5 +957,81 @@ impl Model for BertModel {
                 classifier.forward(&pooled_embeddings)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roberta_splade_scores(decoder: Option<[f32; 6]>) -> Result<Vec<Vec<f32>>> {
+        let device = &Device::Cpu;
+        let config: BertConfig = serde_json::from_value(serde_json::json!({
+            "vocab_size": 3,
+            "hidden_size": 2,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "intermediate_size": 2,
+            "hidden_act": "gelu",
+            "hidden_dropout_prob": 0.0,
+            "max_position_embeddings": 4,
+            "type_vocab_size": 1,
+            "initializer_range": 0.02,
+            "layer_norm_eps": 1e-5,
+            "pad_token_id": 1,
+        }))
+        .unwrap();
+
+        let word_embeddings = [0.5_f32, -1.0, 2.0, 0.25, -0.75, 1.5];
+        let mut tensors = HashMap::from([
+            (
+                "roberta.embeddings.word_embeddings.weight".to_string(),
+                Tensor::from_slice(&word_embeddings, (3, 2), device)?,
+            ),
+            (
+                "lm_head.dense.weight".to_string(),
+                Tensor::eye(2, DType::F32, device)?,
+            ),
+            (
+                "lm_head.dense.bias".to_string(),
+                Tensor::zeros(2, DType::F32, device)?,
+            ),
+            (
+                "lm_head.layer_norm.weight".to_string(),
+                Tensor::ones(2, DType::F32, device)?,
+            ),
+            (
+                "lm_head.layer_norm.bias".to_string(),
+                Tensor::zeros(2, DType::F32, device)?,
+            ),
+            (
+                "lm_head.bias".to_string(),
+                Tensor::from_slice(&[0.1_f32, 0.2, 0.3], 3, device)?,
+            ),
+        ]);
+        if let Some(decoder) = decoder {
+            tensors.insert(
+                "lm_head.decoder.weight".to_string(),
+                Tensor::from_slice(&decoder, (3, 2), device)?,
+            );
+        }
+
+        let vb = VarBuilder::from_tensors(tensors, DType::F32, device);
+        let head = BertSpladeHead::load_roberta(vb, &config)?;
+        let hidden_states = Tensor::from_slice(&[1.0_f32, -0.5, -0.25, 2.0], (1, 2, 2), device)?;
+        head.forward(&hidden_states)?.squeeze(0)?.to_vec2()
+    }
+
+    #[test]
+    fn roberta_splade_head_uses_word_embeddings_when_decoder_is_tied() -> Result<()> {
+        // Safetensors files leave out `lm_head.decoder.weight` when it is tied
+        let tied = roberta_splade_scores(None)?;
+        let explicit = roberta_splade_scores(Some([0.5, -1.0, 2.0, 0.25, -0.75, 1.5]))?;
+        assert_eq!(tied, explicit);
+
+        // A decoder that is in the file still takes precedence over the word embeddings
+        let untied = roberta_splade_scores(Some([1.0, 0.0, 0.0, 1.0, 1.0, 1.0]))?;
+        assert_ne!(tied, untied);
+        Ok(())
     }
 }
