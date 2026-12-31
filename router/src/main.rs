@@ -219,8 +219,23 @@ struct Args {
     cors_allow_origin: Option<Vec<String>>,
 }
 
+/// Unsets `PROMETHEUS_PORT` when it holds a URL instead of a port, and returns that URL.
+///
+/// Kubernetes sets it to e.g. `tcp://10.96.0.5:9090` in every pod that starts in a namespace with a
+/// Service named `prometheus`:
+/// <https://kubernetes.io/docs/concepts/services-networking/service/#environment-variables>
+fn unset_kubernetes_prometheus_port() -> Option<String> {
+    let url = std::env::var("PROMETHEUS_PORT")
+        .ok()
+        .filter(|value| value.contains("://"))?;
+    std::env::remove_var("PROMETHEUS_PORT");
+    Some(url)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    let kubernetes_prometheus_port = unset_kubernetes_prometheus_port();
+
     // Pattern match configuration
     let args: Args = Args::parse();
 
@@ -234,6 +249,10 @@ async fn main() -> Result<()> {
     );
 
     tracing::info!("{args:?}");
+
+    if let Some(url) = kubernetes_prometheus_port {
+        tracing::warn!("Ignoring `PROMETHEUS_PORT={url}`, which Kubernetes sets for a Service named `prometheus`. Use `--prometheus-port` to set the metrics port.");
+    }
 
     // Hack to trim pages regularly
     // see: https://www.algolia.com/blog/engineering/when-allocators-are-hoarding-your-precious-memory/
@@ -301,8 +320,27 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serial_test::serial;
 
     #[test]
+    #[serial]
+    fn prometheus_port_ignores_the_kubernetes_service_url() {
+        let parse = |value: &str| {
+            std::env::set_var("PROMETHEUS_PORT", value);
+            let url = unset_kubernetes_prometheus_port();
+            let args = Args::try_parse_from(["text-embeddings-router", "--model-id", "my-model"]);
+            std::env::remove_var("PROMETHEUS_PORT");
+            (url, args.map(|args| args.prometheus_port).ok())
+        };
+
+        let url = "tcp://10.96.0.5:9090";
+        assert_eq!(parse(url), (Some(url.to_string()), Some(None)));
+        assert_eq!(parse("9000"), (None, Some(Some(9000))));
+        assert_eq!(parse("not-a-port"), (None, None));
+    }
+
+    #[test]
+    #[serial]
     fn debug_output_redacts_api_key() {
         let args = Args::parse_from([
             "text-embeddings-router",
