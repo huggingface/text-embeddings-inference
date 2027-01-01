@@ -554,7 +554,11 @@ impl BertSpladeHead {
         let hidden_states = self.transform.forward(hidden_states)?;
         let hidden_states = self.transform_layer_norm.forward(&hidden_states, None)?;
         let hidden_states = self.decoder.forward(&hidden_states)?;
-        (1.0 + hidden_states)?.log()
+        // In f16, 1 + x rounds to 1 for x below 2^-11, so take the log in f32
+        let dtype = hidden_states.dtype();
+        (1.0 + hidden_states.to_dtype(DType::F32)?)?
+            .log()?
+            .to_dtype(dtype)
     }
 }
 
